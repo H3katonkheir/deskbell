@@ -1,0 +1,42 @@
+# Changelog
+
+## v1.0.1 (2026-11-24)
+
+- Fix: the bell could start off screen on setups with monitors at different
+  scales. Its position was saved in logical points and restored with the
+  scale of the wrong monitor (the primary on Windows, the one under the
+  cursor on Linux). Windows and Linux now save and restore it in physical
+  pixels.
+- A saved position that would put the bell on no monitor (for example one
+  that was unplugged) falls back to the default spot, on every platform.
+
+## v1.0.0 (2026-11-09)
+
+First public release.
+
+- Always-on-top desk bell that AI agents ring through MCP (`request_control`)
+  to ask for the mouse and keyboard. A speech bubble shows which agent is
+  asking and for what task.
+- Click the bell to allow, right-click to deny. Leaving the computer alone for
+  30 s allows it automatically (configurable, or off).
+- Access is a 1-minute lease the agent renews, shown as a ring around the
+  bell. Other agents wait in a queue (the `+N` badge).
+- Moving the mouse (or typing, on Windows) takes control back at once; the
+  agent goes to the front of the queue if it asks again.
+- Hover menu: close, settings, move the bell, and auto-fire, which allows
+  requests without asking while the mouse is idle.
+- MCP over stdio (`deskbell mcp`, which starts the bell if needed) and
+  Streamable HTTP at `http://127.0.0.1:47321/mcp`. The settings window has
+  setup for Claude Code, Claude Desktop, Codex, Gemini CLI, VS Code, Cursor
+  and Windsurf.
+- Claude Code plugin with a skill for the etiquette: prepare, ring, renew,
+  release, and stop when the user takes over.
+- Built-in input tools (move, click, drag, scroll, type, shortcuts), refused
+  unless the agent holds the lease.
+- Windows: low-level input hooks tell physical input from software input, so
+  software clicks can't approve a request or change settings.
+- Single binary for Windows, macOS and Linux (X11), no admin rights. Install
+  to a per-user location and start at login from settings or
+  `deskbell install`.
+- Signed self-updates: checked daily, downloaded in the background, installed
+  on the user's click.
