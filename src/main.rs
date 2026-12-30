@@ -14,6 +14,7 @@ mod input;
 mod install;
 mod manifest;
 mod mcp;
+mod startup;
 mod state;
 mod ui;
 mod update;
@@ -56,7 +57,7 @@ fn attach_terminal() {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let first_run = Config::path().is_some_and(|p| !p.exists());
-    let config = Config::load();
+    let (config, problems) = Config::load();
 
     match args.first().map(String::as_str) {
         Some("-h" | "--help" | "help") => {
@@ -98,8 +99,14 @@ fn main() {
             for n in &notes {
                 eprintln!("deskbell: {n}");
             }
+            if !notes.is_empty() {
+                std::process::exit(1);
+            }
         }
         Some("mcp") => {
+            for p in &problems {
+                eprintln!("deskbell: settings: {p}");
+            }
             let mut port = config.port;
             let mut agent = None;
             let mut autostart = true;
@@ -114,7 +121,7 @@ fn main() {
             }
             bridge::run(port, agent, autostart);
         }
-        None | Some("widget") => run_widget(config, first_run),
+        None | Some("widget") => run_widget(config, problems, first_run),
         Some(other) => {
             attach_terminal();
             eprintln!("deskbell: unknown command '{other}'\n\n{HELP}");
@@ -123,7 +130,11 @@ fn main() {
     }
 }
 
-fn run_widget(config: Config, first_run: bool) {
+fn run_widget(config: Config, mut problems: Vec<String>, first_run: bool) {
+    #[cfg(target_os = "linux")]
+    if let Some(missing) = startup::missing_library() {
+        startup::fail(missing);
+    }
     let port = config.port;
     // After an update the new bell starts while the old one is still closing.
     let wait_for_port = std::env::var_os(update::RESTART_ENV).is_some();
@@ -134,12 +145,7 @@ fn run_widget(config: Config, first_run: bool) {
             Err(_) if wait_for_port && std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
-            Err(e) => {
-                eprintln!(
-                    "deskbell: cannot listen on 127.0.0.1:{port} ({e}). Is the bell already running?"
-                );
-                std::process::exit(1);
-            }
+            Err(e) => startup::fail(&startup::port_problem(port, &e)),
         }
     };
     update::clean_up_old_binaries();
@@ -147,11 +153,18 @@ fn run_widget(config: Config, first_run: bool) {
         // Remember that settings were shown once.
         let _ = config.save();
     }
+    if !problems.is_empty() {
+        for p in &problems {
+            eprintln!("deskbell: settings: {p}");
+        }
+        if let Some(copy) = Config::back_up() {
+            problems.push(format!("The file as it was is kept in {}", copy.display()));
+        }
+    }
     let shared = Arc::new(state::Shared::new(config));
     http::spawn(server, shared.clone(), port);
     // First run opens settings: how to install and connect agents.
-    if let Err(e) = ui::run(shared, first_run) {
-        eprintln!("deskbell: {e}");
-        std::process::exit(1);
+    if let Err(e) = ui::run(shared, first_run, problems) {
+        startup::fail(&format!("Deskbell can't open its window: {e}"));
     }
 }

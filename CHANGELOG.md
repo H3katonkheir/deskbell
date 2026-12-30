@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- One invalid value in the settings file no longer resets every setting. The
+  others are kept, automatic allowing stays off if its value can't be read, and
+  the settings window opens to say what was wrong. Settings are now saved in
+  one step, so a crash can't leave half a file.
+- If deskbell can't start, for example because its port is taken, it says so in
+  a message instead of closing silently.
+- Linux: a missing `libxkbcommon-x11` is explained instead of crashing.
+- If an install fails at the last step, the previous copy is put back.
+- `deskbell uninstall` also removes leftover update files on macOS and Linux,
+  works from the installed copy on Windows, and exits with an error if
+  something could not be removed.
+
 ## v1.0.1 (2026-11-24)
 
 - Fix: the bell could start off screen on setups with monitors at different

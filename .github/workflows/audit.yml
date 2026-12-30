@@ -1,0 +1,28 @@
+name: Dependency audit
+
+# Checks Cargo.lock against the RustSec advisories. Kept apart from CI, so a new
+# advisory for an old dependency doesn't stop a release that fixes something else.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  push:
+    branches: ["prod"]
+    paths: ["Cargo.lock", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["Cargo.lock", ".github/workflows/audit.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10-16
+        with:
+          toolchain: stable
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit

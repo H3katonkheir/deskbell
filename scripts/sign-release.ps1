@@ -18,12 +18,14 @@ Set-Location (Split-Path $PSScriptRoot -Parent)
 
 if ($Tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw "Tag must look like v1.2.3, got '$Tag'" }
 $version = $Matches[1]
-$cargoVersion = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-if ($cargoVersion -ne $version) { Write-Warning "Cargo.toml is at $cargoVersion, the tag is $Tag" }
-
 # The commit you tagged, from your own checkout.
 $commit = git rev-parse --verify --quiet "$Tag^{commit}"
 if ($LASTEXITCODE -ne 0 -or -not $commit) { throw "Tag $Tag doesn't exist in this checkout" }
+
+# The binaries report the version in the tagged Cargo.toml. If the manifest named a
+# newer one, installed copies would offer the same update again after every install.
+$cargoVersion = (git show "${commit}:Cargo.toml" | Select-String -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+if ($cargoVersion -ne $version) { throw "Cargo.toml is at $cargoVersion in $Tag. Bump it and tag again." }
 
 # The successful CI run for that tag, which must have built exactly that commit.
 $runs = gh run list --workflow ci.yml --branch $Tag --event push --limit 20 --json databaseId,headSha,conclusion | ConvertFrom-Json

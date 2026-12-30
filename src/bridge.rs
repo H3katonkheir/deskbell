@@ -152,7 +152,8 @@ fn launch_widget() {
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .env(crate::startup::QUIET_ENV, "1");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

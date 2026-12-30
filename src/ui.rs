@@ -35,7 +35,8 @@ const IDLE_REPAINT: Duration = Duration::from_secs(2);
 /// The window position is saved once it has stayed put this long.
 const POS_SAVE_DELAY: Duration = Duration::from_secs(1);
 
-pub fn run(shared: Arc<Shared>, open_settings: bool) -> eframe::Result {
+/// `problems`: what was wrong with the saved settings, shown until dismissed.
+pub fn run(shared: Arc<Shared>, open_settings: bool, problems: Vec<String>) -> eframe::Result {
     let pos = shared.config.lock().unwrap().window_pos;
     #[allow(unused_mut)]
     let mut viewport = egui::ViewportBuilder::default()
@@ -86,7 +87,8 @@ pub fn run(shared: Arc<Shared>, open_settings: bool) -> eframe::Result {
             let auto_update = shared.config.lock().unwrap().auto_update;
             let updates = crate::update::start(cc.egui_ctx.clone(), auto_update);
             let mut app = BellApp::new(shared, positioned, updates);
-            app.show_settings = open_settings;
+            app.show_settings = open_settings || !problems.is_empty();
+            app.config_problems = problems;
             #[cfg(not(windows))]
             {
                 app.restore = pos.map(Pos2::from);
@@ -107,6 +109,7 @@ struct BellApp {
     menu_until: Option<Instant>,
     show_settings: bool,
     draft: Config,
+    config_problems: Vec<String>,
     saved_msg: Option<(String, Instant)>,
     last_pos: Option<Pos2>,
     pos_dirty_since: Option<Instant>,
@@ -141,6 +144,7 @@ impl BellApp {
             menu_until: None,
             show_settings: false,
             draft,
+            config_problems: Vec::new(),
             saved_msg: None,
             last_pos: None,
             pos_dirty_since: None,
@@ -1364,7 +1368,10 @@ impl BellApp {
                     ..new
                 };
                 let msg = match cfg.save() {
-                    Ok(()) => "Saved".to_string(),
+                    Ok(()) => {
+                        self.config_problems.clear();
+                        "Saved".to_string()
+                    }
                     Err(e) => format!("Could not save: {e}"),
                 };
                 let settings = cfg.broker_settings();
@@ -1399,6 +1406,26 @@ impl BellApp {
             .settings_info
             .take()
             .unwrap_or_else(|| SettingsInfo::load(self.port));
+
+        // ---- problems with the settings file ----------------------------------------
+        if !self.config_problems.is_empty() {
+            card(ui, "Some settings could not be read", |ui| {
+                for problem in &self.config_problems {
+                    ui.label(problem);
+                }
+                ui.weak("Check the settings below, then save them.");
+                if ui.button("Save these settings").clicked() {
+                    let result = shared.config.lock().unwrap().save();
+                    self.saved_msg = Some(match result {
+                        Ok(()) => {
+                            self.config_problems.clear();
+                            ("Saved".to_owned(), Instant::now())
+                        }
+                        Err(e) => (format!("Could not save: {e}"), Instant::now()),
+                    });
+                }
+            });
+        }
 
         // ---- install & startup -------------------------------------------------------
         card(ui, "Install & startup", |ui| {

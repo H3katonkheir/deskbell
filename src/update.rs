@@ -200,25 +200,9 @@ fn apply(ready: &Ready, exe: &Path) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&ready.path, fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?;
-        // Atomic; processes still running the old binary keep their copy.
-        fs::rename(&ready.path, exe).map_err(|e| format!("Could not replace the binary: {e}"))?;
     }
-    #[cfg(windows)]
-    {
-        // A running exe can be renamed but not replaced.
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let mut old = exe.file_name().unwrap_or_default().to_os_string();
-        old.push(format!(".old-{stamp}"));
-        let old = exe.with_file_name(old);
-        fs::rename(exe, &old).map_err(|e| format!("Could not move the old binary aside: {e}"))?;
-        if let Err(e) = fs::rename(&ready.path, exe) {
-            let _ = fs::rename(&old, exe);
-            return Err(format!("Could not put the new binary in place: {e}"));
-        }
-    }
+    crate::install::replace(&ready.path, exe)
+        .map_err(|e| format!("Could not replace the binary: {e}"))?;
 
     std::process::Command::new(exe)
         .env(RESTART_ENV, "1")
