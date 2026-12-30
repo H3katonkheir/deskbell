@@ -36,6 +36,19 @@
 - `deskbell uninstall` also removes leftover update files on macOS and Linux,
   works from the installed copy on Windows, and exits with an error if
   something could not be removed.
+- Every request gets its own auto-allow countdown, which also restarts when an
+  agent changes its name or task.
+- Typing delays auto-allow on every platform, and nothing is allowed
+  automatically while the bell can't read the cursor position.
+- The bell, its menu and its settings ignore input made with Deskbell's own
+  tools. On Windows, a click counts only together with a physical mouse button
+  event in the same place; touch and pen don't work there in that mode.
+- A click counts only for the request that was on screen, not for one that
+  appeared just before it.
+- Alt+F4 and Cmd+Q no longer close the bell; use its menu.
+- Long names and tasks are shortened in the speech bubble, so the approval
+  lines always stay visible.
+- Moving the mouse no longer redraws the bell all the time.
 
 ## v1.0.1 (2026-11-24)
 

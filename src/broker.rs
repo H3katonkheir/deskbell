@@ -7,8 +7,11 @@
 //!   for the request at the head of the queue.
 //! * The user grants by clicking the bell (`user_allow`) or denies with a
 //!   right-click (`user_deny`).
-//! * If the bell rings and the cursor is not moved for `idle_grant`, the head
-//!   of the queue is granted automatically.
+//! * If the bell rings and the user does nothing for `idle_grant`, the head of
+//!   the queue is granted automatically. The countdown belongs to one request:
+//!   it starts again when another one, or another text, is at the head.
+//! * Nothing is granted automatically while the user can't be observed
+//!   (`set_observable`): no sign of them doesn't mean they're away.
 //! * With `auto_fire` on, the head of the queue is granted without asking as
 //!   soon as the user hasn't touched the mouse for `AUTO_FIRE_IDLE` (so taking
 //!   control back isn't immediately undone by the next request).
@@ -36,6 +39,9 @@ pub const ACTION_GRACE: Duration = Duration::from_millis(200);
 /// Auto-fire mode: how long the user must leave the mouse alone before the
 /// next request is granted without asking.
 pub const AUTO_FIRE_IDLE: Duration = Duration::from_secs(2);
+/// The bell must have been ringing for a request this long before a click
+/// answers it: a click any sooner was meant for what was there before.
+pub const ANSWER_DELAY: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -60,6 +66,8 @@ impl Default for Settings {
 
 #[derive(Clone, Debug)]
 pub struct Request {
+    /// Identifies what the user is asked: changes with the agent name or task.
+    pub id: u64,
     pub session: String,
     pub agent: String,
     pub task: String,
@@ -124,7 +132,11 @@ pub struct Broker {
     /// Position against which movement is measured.
     anchor: Option<(i32, i32)>,
     last_user_move: Option<Instant>,
-    ring_since: Option<Instant>,
+    /// The request (its id) the bell is ringing for, and since when.
+    ring: Option<(u64, Instant)>,
+    next_id: u64,
+    /// The user's activity can't be observed right now.
+    blind: bool,
     acting: u32,
     /// Ignore cursor samples until then (after an injected action).
     suppress_until: Option<Instant>,
@@ -155,7 +167,9 @@ impl Broker {
             cursor: None,
             anchor: None,
             last_user_move: None,
-            ring_since: None,
+            ring: None,
+            next_id: 0,
+            blind: false,
             acting: 0,
             suppress_until: None,
             grace_until: None,
@@ -203,7 +217,7 @@ impl Broker {
 
     /// Time until the ringing request is auto-granted (if the cursor stays still).
     pub fn auto_grant_in(&self, now: Instant) -> Option<Duration> {
-        if self.holder.is_some() || self.queue.is_empty() {
+        if self.holder.is_some() || self.queue.is_empty() || self.blind {
             return None;
         }
         if self.settings.auto_fire {
@@ -213,7 +227,7 @@ impl Broker {
             });
         }
         let idle = self.settings.idle_grant?;
-        let ring_since = self.ring_since?;
+        let (_, ring_since) = self.ring?;
         let start = match self.last_user_move {
             Some(m) if m > ring_since => m,
             _ => ring_since,
@@ -262,15 +276,19 @@ impl Broker {
             self.ended.insert(session.to_string(), Ended::FullScreen);
             return self.status(session, now);
         }
+        let id = self.next_id;
+        self.next_id += 1;
         if let Some(r) = self.queue.iter_mut().find(|r| r.session == session) {
             r.last_seen = now;
             if r.agent != agent || r.task != task {
+                r.id = id;
                 r.agent = agent.to_string();
                 r.task = task.to_string();
                 self.touch();
             }
         } else {
             let req = Request {
+                id,
                 session: session.to_string(),
                 agent: agent.to_string(),
                 task: task.to_string(),
@@ -330,7 +348,16 @@ impl Broker {
         self.ended.remove(session);
     }
 
-    /// The user clicked the bell.
+    /// Whether a click may answer the request `id`, the one the user was
+    /// looking at: it must still be the one ringing, and not only just now.
+    pub fn can_answer(&self, id: u64, now: Instant) -> bool {
+        self.ringing().is_some_and(|r| r.id == id)
+            && self.ring.is_some_and(|(ringing, since)| {
+                ringing == id && now.saturating_duration_since(since) >= ANSWER_DELAY
+            })
+    }
+
+    /// The user clicked the bell (see [`Self::can_answer`]).
     pub fn user_allow(&mut self, now: Instant) -> bool {
         if self.holder.is_none() && !self.queue.is_empty() {
             self.grant_head(GrantReason::UserClick, now);
@@ -349,7 +376,6 @@ impl Broker {
             return false;
         };
         self.ended.insert(r.session, Ended::Denied);
-        self.ring_since = None;
         self.touch();
         self.tick(now);
         true
@@ -371,9 +397,6 @@ impl Broker {
         self.queue.retain(|r| r.session != session);
         if before != self.queue.len() {
             self.ended.insert(session.to_string(), Ended::Denied);
-            if self.queue.is_empty() {
-                self.ring_since = None;
-            }
             self.touch();
             self.tick(now);
         }
@@ -445,6 +468,38 @@ impl Broker {
         }
     }
 
+    /// Whether the user's activity can be observed. Call it regularly while it
+    /// can't: automatic grants wait, and the countdown restarts afterwards.
+    pub fn set_observable(&mut self, observable: bool, now: Instant) {
+        if !observable {
+            self.last_user_move = Some(now);
+        }
+        if self.blind == observable {
+            self.blind = !observable;
+            self.touch();
+        }
+    }
+
+    /// The user is there, but did nothing that takes control back.
+    pub fn on_presence(&mut self, now: Instant) {
+        self.last_user_move = Some(now);
+    }
+
+    /// There was input that isn't cursor movement (typing, a click) and may
+    /// come from the user or from software. Our own actions don't count.
+    pub fn on_other_input(&mut self, now: Instant) {
+        if self.acting == 0 && self.suppress_until.is_none_or(|t| now >= t) {
+            self.on_presence(now);
+        }
+    }
+
+    /// Whether one of our own injected actions is running, or ended at `t` or later.
+    pub fn own_action_since(&self, t: Instant) -> bool {
+        self.acting > 0 || self.suppress_until.is_some_and(|s| s >= t + ACTION_GRACE)
+    }
+
+    // No `touch`: this runs for every bit of mouse movement, and nothing
+    // waiting for a change needs to know unless the holder loses control.
     fn user_activity(&mut self, now: Instant) {
         self.last_user_move = Some(now);
         if let Some(l) = &self.holder {
@@ -452,7 +507,6 @@ impl Broker {
             self.end_holder(Ended::RevokedByMovement);
             self.priority.insert(session);
         }
-        self.touch();
     }
 
     /// Called before the holder performs an injected mouse action.
@@ -532,9 +586,9 @@ impl Broker {
             self.touch();
         }
 
-        if self.holder.is_none() && !self.queue.is_empty() {
-            if self.ring_since.is_none() {
-                self.ring_since = Some(now);
+        if let Some(id) = self.ringing().map(|r| r.id) {
+            if self.ring.is_none_or(|(ringing, _)| ringing != id) {
+                self.ring = Some((id, now));
                 self.touch();
             }
             if self.auto_grant_in(now).is_some_and(|d| d.is_zero()) {
@@ -545,8 +599,8 @@ impl Broker {
                 };
                 self.grant_head(reason, now);
             }
-        } else if self.holder.is_none() && self.ring_since.is_some() {
-            self.ring_since = None;
+        } else if self.ring.is_some() {
+            self.ring = None;
             self.touch();
         }
     }
@@ -564,7 +618,7 @@ impl Broker {
             expires_at: now + self.settings.lease,
             reason,
         });
-        self.ring_since = None;
+        self.ring = None;
         self.reset_motion();
         self.grace_until = Some(now + GRANT_GRACE);
         self.touch();
@@ -706,6 +760,134 @@ mod tests {
         assert!(matches!(b.status("a", t + s(31)), Status::Queued { .. }));
         b.tick(t + s(50));
         assert!(matches!(b.status("a", t + s(50)), Status::Holding { .. }));
+    }
+
+    #[test]
+    fn the_next_request_gets_its_own_countdown() {
+        let (mut b, t) = broker();
+        b.request("a", "A", "x", t);
+        b.request("b", "B", "y", t);
+        // a leaves (or is denied, or removed) late in its countdown
+        b.release("a", t + s(28));
+        b.tick(t + s(57));
+        assert!(matches!(b.status("b", t + s(57)), Status::Queued { .. }));
+        b.tick(t + s(58));
+        assert!(matches!(b.status("b", t + s(58)), Status::Holding { .. }));
+
+        // the same when another request takes the first place
+        let (mut b, t) = broker();
+        b.request("a", "A", "x", t);
+        b.user_allow(t);
+        b.on_cursor((300, 300), t + s(5));
+        b.request("b", "B", "y", t + s(6));
+        b.request("a", "A", "x", t + s(30));
+        assert_eq!(b.auto_grant_in(t + s(30)), Some(s(30)));
+    }
+
+    #[test]
+    fn a_changed_text_restarts_the_countdown() {
+        let (mut b, t) = broker();
+        b.request("a", "A", "look", t);
+        b.request("a", "A", "look", t + s(20)); // polling doesn't
+        assert_eq!(b.auto_grant_in(t + s(20)), Some(s(10)));
+        b.request("a", "A", "delete", t + s(29));
+        assert_eq!(b.auto_grant_in(t + s(29)), Some(s(30)));
+        b.request("a", "Z", "delete", t + s(40));
+        assert_eq!(b.auto_grant_in(t + s(40)), Some(s(30)));
+    }
+
+    #[test]
+    fn a_click_only_answers_the_request_that_was_shown() {
+        let (mut b, t) = broker();
+        let soon = Duration::from_millis(100);
+        b.request("a", "A", "x", t);
+        b.user_allow(t);
+        b.on_cursor((300, 300), t + s(5));
+        b.request("b", "B", "y", t + s(6));
+        let shown = b.ringing().unwrap().id;
+        assert!(
+            !b.can_answer(shown, t + s(6) + soon),
+            "too soon to be meant"
+        );
+        assert!(b.can_answer(shown, t + s(7)));
+        // a jumps the queue just before the click
+        b.request("a", "A", "x", t + s(8));
+        assert!(!b.can_answer(shown, t + s(8) + soon));
+        let new = b.ringing().unwrap().id;
+        assert!(!b.can_answer(new, t + s(8) + soon));
+        assert!(!b.can_answer(shown, t + s(20)));
+        assert!(b.can_answer(new, t + s(20)));
+        // so does a new text
+        b.request("a", "A", "something else", t + s(21));
+        assert!(!b.can_answer(new, t + s(30)));
+    }
+
+    #[test]
+    fn nothing_is_granted_while_the_user_cannot_be_observed() {
+        let (mut b, t) = broker();
+        b.request("a", "A", "x", t);
+        for i in 1..=100 {
+            b.set_observable(false, t + s(i));
+            b.tick(t + s(i));
+        }
+        assert!(b.holder().is_none());
+        assert_eq!(b.auto_grant_in(t + s(100)), None);
+        b.settings.auto_fire = true;
+        b.tick(t + s(100));
+        assert!(b.holder().is_none());
+        b.settings.auto_fire = false;
+        // The countdown starts over once the user can be observed again.
+        b.set_observable(true, t + s(101));
+        b.tick(t + s(129));
+        assert!(b.holder().is_none());
+        b.tick(t + s(130));
+        assert!(b.holder().is_some());
+    }
+
+    #[test]
+    fn typing_delays_the_countdown_without_taking_control_back() {
+        let (mut b, t) = broker();
+        b.request("a", "A", "x", t);
+        b.on_other_input(t + s(20));
+        assert_eq!(b.auto_grant_in(t + s(20)), Some(s(30)));
+        b.on_presence(t + s(25));
+        assert_eq!(b.auto_grant_in(t + s(25)), Some(s(30)));
+        b.user_allow(t + s(26));
+        b.on_other_input(t + s(40));
+        b.on_presence(t + s(40));
+        assert!(matches!(b.status("a", t + s(40)), Status::Holding { .. }));
+    }
+
+    #[test]
+    fn own_actions_are_recognised_and_are_not_the_user() {
+        let (mut b, t) = broker();
+        let ms = Duration::from_millis;
+        b.request("a", "A", "x", t);
+        b.request("b", "B", "y", t);
+        b.user_allow(t);
+        assert!(!b.own_action_since(t));
+        b.begin_action("a", t + s(5)).unwrap();
+        assert!(b.own_action_since(t + s(5)));
+        b.on_other_input(t + s(5));
+        b.end_action(t + s(6));
+        b.on_other_input(t + s(6) + ms(100));
+        assert!(b.own_action_since(t + s(6)));
+        assert!(!b.own_action_since(t + s(6) + ms(1)));
+        // none of it counted as the user, so auto-fire doesn't wait
+        b.settings.auto_fire = true;
+        b.release("a", t + s(7));
+        assert!(matches!(b.status("b", t + s(7)), Status::Holding { .. }));
+    }
+
+    #[test]
+    fn moving_the_mouse_alone_is_not_a_change() {
+        let (mut b, t) = broker();
+        let v = b.version();
+        for i in 1..20 {
+            b.on_cursor((100 + 50 * i, 100), t + s(1));
+            b.on_user_input((50, 0), false, t + s(1));
+        }
+        assert_eq!(b.version(), v);
     }
 
     #[test]
