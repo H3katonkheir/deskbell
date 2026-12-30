@@ -18,20 +18,32 @@ pub const SESSION_HEADER: &str = "Mcp-Session-Id";
 const MAX_BODY: usize = 1 << 20;
 /// Calls handled at the same time; each waiting agent takes one.
 const MAX_CALLS: usize = 64;
+/// More for messages that are answered at once, so that agents can still
+/// cancel a request or release control when all calls are taken.
+const RESERVED: usize = 16;
 
-/// One of the `MAX_CALLS` slots, freed when dropped.
-struct Slot<'a>(&'a AtomicUsize);
+/// Counts a message as being handled until it's dropped.
+struct Slot<'a> {
+    used: &'a AtomicUsize,
+    /// Taken from the reserve: only for messages that don't take long.
+    reserved: bool,
+}
 
 impl<'a> Slot<'a> {
     fn take(used: &'a AtomicUsize) -> Option<Self> {
-        let slot = Slot(used); // counted either way, so dropping it is always right
-        (used.fetch_add(1, Ordering::SeqCst) < MAX_CALLS).then_some(slot)
+        let before = used.fetch_add(1, Ordering::SeqCst);
+        // Counted either way, so dropping it is always right.
+        let slot = Slot {
+            used,
+            reserved: before >= MAX_CALLS,
+        };
+        (before < MAX_CALLS + RESERVED).then_some(slot)
     }
 }
 
 impl Drop for Slot<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.used.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -181,7 +193,7 @@ fn handle(mut req: Request, shared: &Shared, port: u16) {
             if !is_json(get_header(&req, "Content-Type")) {
                 return refuse(req, 415, "Content-Type must be application/json");
             }
-            let Some(_slot) = Slot::take(&shared.calls_in_progress) else {
+            let Some(slot) = Slot::take(&shared.calls_in_progress) else {
                 return refuse(req, 503, "too many calls at the same time");
             };
             if req.body_length().is_some_and(|len| len > MAX_BODY) {
@@ -198,7 +210,8 @@ fn handle(mut req: Request, shared: &Shared, port: u16) {
             }
             let session = get_header(&req, SESSION_HEADER).map(str::to_string);
             let connected = || peer::is_connected(client, port);
-            let (status, out, new_session) = handle_mcp_post(shared, session, &body, &connected);
+            let (status, out, new_session) =
+                handle_mcp_post(shared, session, &body, slot.reserved, &connected);
             let mut resp = match out {
                 Some(v) => json_response(status, &v),
                 None => Response::from_string("").with_status_code(status),
@@ -230,6 +243,7 @@ fn handle_mcp_post(
     shared: &Shared,
     session: Option<String>,
     body: &str,
+    quick_only: bool,
     connected: &dyn Fn() -> bool,
 ) -> (u16, Option<Value>, Option<String>) {
     let msg: Value = match serde_json::from_str(body) {
@@ -256,6 +270,12 @@ fn handle_mcp_post(
             )),
             None,
         );
+    }
+
+    if quick_only && mcp::can_take_long(&msg) {
+        let id = msg.get("id").unwrap_or(&Value::Null);
+        let error = mcp::rpc_error(id, -32000, "too many calls at the same time");
+        return (503, Some(error), None);
     }
 
     if msg.get("method").and_then(Value::as_str) == Some("initialize") {
@@ -569,7 +589,13 @@ pub mod tests {
                 shared.calls_in_progress.load(Ordering::SeqCst) == MAX_CALLS - 1
             });
         }
+        // Then only messages that are answered at once get through.
         shared.calls_in_progress.store(MAX_CALLS, Ordering::SeqCst);
+        assert_eq!(post(port, &session, &request_control(2)).0, 503);
+        assert_eq!(post(port, &session, &cancel(3)).0, 202);
+        shared
+            .calls_in_progress
+            .store(MAX_CALLS + RESERVED, Ordering::SeqCst);
         assert_eq!(post(port, &session, &ping).0, 503);
     }
 }

@@ -44,12 +44,15 @@ pub fn is_connected(client: Option<SocketAddr>, port: u16) -> bool {
 #[cfg(target_os = "linux")]
 fn owner(client_port: u16, port: u16) -> Peer {
     use std::os::unix::fs::MetadataExt;
-    let (Ok(table), Ok(me)) = (
+    let (Ok(mut table), Ok(me)) = (
         std::fs::read_to_string("/proc/net/tcp"),
         std::fs::metadata("/proc/self"),
     ) else {
         return Peer::Unknown;
     };
+    // Clients can also reach 127.0.0.1 from an IPv6 socket. There is no such
+    // table when IPv6 is off.
+    table += &std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
     match owner_in(&table, client_port, port) {
         None => Peer::Gone,
         Some(uid) if uid == me.uid() || uid == 0 => Peer::SameUser,
@@ -57,18 +60,22 @@ fn owner(client_port: u16, port: u16) -> Peer {
     }
 }
 
-/// The user id of a connection in `/proc/net/tcp`. Sockets no process has
+/// The user id of a connection in `/proc/net/tcp` and `tcp6`. Sockets no process has
 /// open any more can be listed as root's, but have no inode.
 #[cfg(target_os = "linux")]
 fn owner_in(table: &str, client_port: u16, port: u16) -> Option<u32> {
     // Established, or the client has finished sending (FIN_WAIT1 and 2).
     const OPEN: [&str; 3] = ["01", "04", "05"];
     let ip = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
-    let local = format!("{ip:08X}:{client_port:04X}");
-    let remote = format!("{ip:08X}:{port:04X}");
-    table.lines().skip(1).find_map(|line| {
+    // The same address in IPv6 is ::ffff:127.0.0.1, listed as four words.
+    let mapped = u32::from_ne_bytes([0, 0, 0xff, 0xff]);
+    let ends = ["".to_string(), format!("{:016X}{mapped:08X}", 0)].map(|prefix| {
+        let end = |port: u16| format!("{prefix}{ip:08X}:{port:04X}");
+        [end(client_port), end(port)]
+    });
+    table.lines().find_map(|line| {
         let f: Vec<&str> = line.split_whitespace().collect();
-        (f.len() > 9 && f[1] == local && f[2] == remote && OPEN.contains(&f[3]) && f[9] != "0")
+        (f.len() > 9 && ends.iter().any(|e| f[1..3] == *e) && OPEN.contains(&f[3]) && f[9] != "0")
             .then(|| f[7].parse().ok())
             .flatten()
     })
@@ -397,6 +404,19 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn recognises_a_connection_from_an_ipv6_socket() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let Ok(client) = TcpStream::connect(format!("[::ffff:127.0.0.1]:{port}")) else {
+            return; // no IPv6 on this computer
+        };
+        let (_accepted, addr) = server.accept().unwrap();
+        assert_eq!(look_up(Some(addr), port), Peer::SameUser);
+        drop(client);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn reads_the_owner_from_proc() {
@@ -411,6 +431,17 @@ mod tests {
         assert_eq!(owner_in(&row("05", 0, 0), 50000, 47321), None);
         assert_eq!(owner_in(&row("01", 1001, 123), 50001, 47321), None);
         assert_eq!(owner_in("header\n", 50000, 47321), None);
+        // From /proc/net/tcp6 on x86 and ARM.
+        #[cfg(target_endian = "little")]
+        assert_eq!(
+            owner_in(
+                "  0: 0000000000000000FFFF00000100007F:C350 0000000000000000FFFF00000100007F:B8D9 \
+                 01 00000000:00000000 00:00000000 00000000 1001 0 123 1",
+                50000,
+                47321
+            ),
+            Some(1001)
+        );
     }
 
     #[test]

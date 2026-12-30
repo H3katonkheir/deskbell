@@ -293,6 +293,16 @@ pub fn is_action(tool: &str) -> bool {
     tool.starts_with("mouse_") || matches!(tool, "type_text" | "press_keys")
 }
 
+/// Whether answering a message can take a while: waiting for the user, or
+/// acting on the screen.
+pub fn can_take_long(msg: &Value) -> bool {
+    msg.get("method").and_then(Value::as_str) == Some("tools/call")
+        && msg
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .is_some_and(|tool| tool == "request_control" || is_action(tool))
+}
+
 fn call_tool(shared: &Shared, caller: &Caller, name: &str, args: &Value) -> Option<Value> {
     let session = caller.session;
     // Joining the line comes first, to keep the order of arrival.
