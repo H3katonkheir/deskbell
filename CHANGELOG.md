@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The bell hides while you're in a full-screen app, and requests are declined
+  automatically instead of ringing (or being auto-allowed) unseen. The agent is
+  told why. On by default; Settings → Behaviour turns it off.
+
 ## v1.0.1 (2026-11-24)
 
 - Fix: the bell could start off screen on setups with monitors at different

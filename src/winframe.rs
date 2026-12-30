@@ -22,9 +22,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetWindowRect, STYLESTRUCT, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_NCCALCSIZE,
-    WM_STYLECHANGING, WNDPROC, WS_EX_LAYERED,
+    CallWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetWindowRect, STYLESTRUCT, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetWindowPos, ShowWindow, WM_NCCALCSIZE, WM_STYLECHANGING, WNDPROC, WS_EX_LAYERED,
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -65,6 +65,20 @@ pub fn apply(cc: &eframe::CreationContext<'_>, pos: Option<[f32; 2]>, anchor: [f
         );
     }
     placed
+}
+
+/// Shows or hides the bell without giving it the focus. winit's own
+/// `set_visible(true)` activates the window, which would take the keyboard
+/// away from the app the user just switched to.
+pub fn set_visible(frame: &eframe::Frame, visible: bool) {
+    let Ok(handle) = frame.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::Win32(h) = handle.as_raw() {
+        let show = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+        // SAFETY: the handle belongs to our live window.
+        unsafe { ShowWindow(h.hwnd.get() as HWND, show) };
+    }
 }
 
 unsafe fn place(hwnd: HWND, x: i32, y: i32, anchor: [f32; 2]) -> bool {

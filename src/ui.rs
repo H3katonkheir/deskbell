@@ -83,6 +83,7 @@ pub fn run(shared: Arc<Shared>, open_settings: bool) -> eframe::Result {
             let positioned = pos.is_some();
             // Started after the window exists so DPI awareness is already set (Windows).
             crate::input::spawn_monitor(shared.clone());
+            crate::fullscreen::spawn_monitor(shared.clone());
             let auto_update = shared.config.lock().unwrap().auto_update;
             let updates = crate::update::start(cc.egui_ctx.clone(), auto_update);
             let mut app = BellApp::new(shared, positioned, updates);
@@ -104,6 +105,8 @@ struct BellApp {
     #[cfg(not(windows))]
     restore: Option<Pos2>,
     passthrough: Option<bool>,
+    /// The window is hidden because the user is in a full-screen app.
+    hidden: bool,
     menu_until: Option<Instant>,
     show_settings: bool,
     draft: Config,
@@ -138,6 +141,7 @@ impl BellApp {
             #[cfg(not(windows))]
             restore: None,
             passthrough: None,
+            hidden: false,
             menu_until: None,
             show_settings: false,
             draft,
@@ -269,7 +273,45 @@ impl eframe::App for BellApp {
         [0.0, 0.0, 0.0, 0.0]
     }
 
+    /// Also runs while the window is hidden, unlike `ui`.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let hide = self.shared.with(|b, _| b.fullscreen());
+        if hide == self.hidden {
+            return;
+        }
+        if ctx.cumulative_frame_nr() == 0 {
+            // eframe shows the window after its first frame, so hiding it has to wait.
+            ctx.request_repaint();
+            return;
+        }
+        self.hidden = hide;
+        #[cfg(windows)]
+        crate::winframe::set_visible(frame, !hide);
+        #[cfg(not(windows))]
+        {
+            #[cfg(not(target_os = "macos"))]
+            crate::fullscreen::keep_unfocused(frame);
+            #[cfg(target_os = "macos")]
+            let _ = frame;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(!hide));
+        }
+        if !hide {
+            self.menu_until = None;
+            // X11 window managers may place the window anew.
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                self.restore = self.restore.or(self.last_pos);
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // The last pass before the window disappears. Leaving out the settings
+        // window closes it; it comes back, edits included, with the bell.
+        if self.hidden {
+            return;
+        }
         let ctx = ui.ctx().clone();
         let now = Instant::now();
         let typing_counts = self.shared.hardware_detection()
@@ -1566,6 +1608,15 @@ impl BellApp {
             })
             .response
             .on_hover_text("The full bell comes back when you hover it or an agent rings.");
+            switch_row(
+                ui,
+                &mut d.hide_in_fullscreen,
+                "Hide and decline requests while I'm in a full-screen app",
+            )
+            .on_hover_text(
+                "Agents are told why. One that already has control keeps it until it's done \
+                     or you move the mouse.",
+            );
             ui.add_space(4.0);
             egui::Grid::new("behaviour-grid")
                 .num_columns(2)
