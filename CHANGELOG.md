@@ -12,9 +12,30 @@
 - After the bell restarts, calls that reconnect together share one session, so
   an agent no longer loses control it was just given.
 - `deskbell mcp` turns replies that aren't valid MCP answers into proper errors.
+- Taking control back, or the lease ending, now also stops an action that is
+  still running (typing, key repeats, scrolling, drags), on every platform.
+  The agent is told how far it got.
+- A drag that fails partway no longer leaves the mouse button pressed, and a
+  failed shortcut releases its modifier keys.
+- `press_keys` can press `+` on its own, and types `A` as a capital.
+- Windows: if the keyboard hook can't be installed, the bell no longer says
+  that typing takes control back, and the settings say why.
 - The bell hides while you're in a full-screen app, and requests are declined
   automatically instead of ringing (or being auto-allowed) unseen. The agent is
   told why. On by default; Settings → Behaviour turns it off.
+- Dependencies updated for published security advisories (tiny_http, serde_json,
+  curve25519-dalek).
+- One invalid value in the settings file no longer resets every setting. The
+  others are kept, automatic allowing stays off if its value can't be read, and
+  the settings window opens to say what was wrong. Settings are now saved in
+  one step, so a crash can't leave half a file.
+- If deskbell can't start, for example because its port is taken, it says so in
+  a message instead of closing silently.
+- Linux: a missing `libxkbcommon-x11` is explained instead of crashing.
+- If an install fails at the last step, the previous copy is put back.
+- `deskbell uninstall` also removes leftover update files on macOS and Linux,
+  works from the installed copy on Windows, and exits with an error if
+  something could not be removed.
 
 ## v1.0.1 (2026-11-24)
 

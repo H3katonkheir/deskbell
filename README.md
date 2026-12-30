@@ -49,6 +49,9 @@ deskbell is a single file: no installer and no admin rights needed.
      xattr -d com.apple.quarantine deskbell-macos-arm64     # macOS only
      ./deskbell-macos-arm64
      ```
+   - **Linux** also needs the library `libxkbcommon-x11`, which most desktops already have. If
+     deskbell says it's missing: `sudo apt install libxkbcommon-x11-0` on Debian and Ubuntu, or
+     the package `libxkbcommon-x11` on Fedora and Arch.
 3. **Click Install.** On first run the bell opens its settings. *Install & startup* → **Install**
    copies deskbell to a fixed place and restarts it from there:
    - Windows: `%LOCALAPPDATA%\Programs\deskbell\deskbell.exe`, with a Start menu shortcut
@@ -72,6 +75,8 @@ compromised download or repository alone can't push code to you.
 **Uninstall:** run `deskbell uninstall` (Windows:
 `%LOCALAPPDATA%\Programs\deskbell\deskbell.exe uninstall`). It removes the installed binary, the
 shortcut and the login entry, and keeps your settings (Settings → *Config file* shows where).
+If something can't be removed it says so and exits with an error. Windows can't delete a program
+that is still running, so there a copy in use is moved to your temporary files folder instead.
 
 ### Build from source
 
@@ -81,7 +86,8 @@ cargo build --release
 ```
 
 Linux build dependencies (Debian/Ubuntu):
-`sudo apt install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev`
+`sudo apt install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-0`
+(the last one is only needed to run it).
 
 Builds running from a cargo `target` folder don't offer to install or update themselves. Every
 CI run also attaches the four binaries as artifacts.
@@ -214,7 +220,8 @@ at the top-left of the main display.
   based on whether the cursor is over the bell or its menu.
 * `GET http://127.0.0.1:47321/status` returns the current state as JSON (handy for debugging).
 * Settings live in the platform config dir (`%APPDATA%\deskbell\...`,
-  `~/Library/Application Support/dev.deskbell.deskbell/`, `~/.config/deskbell/`).
+  `~/Library/Application Support/dev.deskbell.deskbell/`, `~/.config/deskbell/`). If a value
+  in the file isn't valid, only that setting is reset, and the settings window opens to tell you.
 
 ### How the bell knows it's you
 
@@ -236,6 +243,10 @@ Settings → *How the bell knows it's you*:
 * **Any movement** (the only mode on macOS/Linux for now). The cursor moving more than the
   threshold from where it was after the agent's last action counts as you. Only deskbell's own
   tools are excluded, so agents must use them. Typing can't be detected in this mode.
+
+Either way, taking control back also stops an action that is still running, such as a long
+text being typed or a drag. What was already done stays done, and the agent is told how far
+it got.
 
 ### Full-screen apps
 
@@ -303,7 +314,8 @@ Source layout: `broker.rs` (pure state machine), `state.rs` (shared state + wait
 input detection), `fullscreen.rs` (full-screen app detection), `mcp.rs` (protocol + tools),
 `http.rs` (Streamable HTTP endpoint), `peer.rs` (which user a connection comes from),
 `bridge.rs` (stdio ↔ HTTP), `turns.rs` (keeps actions in order), `ui.rs` (widget + settings),
-`clients.rs` (MCP client install shortcuts), `update.rs` + `manifest.rs` (signed self-update), `icon.rs`, `config.rs`. The Claude
+`clients.rs` (MCP client install shortcuts), `startup.rs` (errors that stop it from starting),
+`update.rs` + `manifest.rs` (signed self-update), `icon.rs`, `config.rs`. The Claude
 Code plugin is `.claude-plugin/` + `skills/deskbell/SKILL.md`; check it with
 `claude plugin validate .`.
 
@@ -311,7 +323,7 @@ Code plugin is `.claude-plugin/` + `skills/deskbell/SKILL.md`; check it with
 
 1. Bump `version` in `Cargo.toml` and `.claude-plugin/plugin.json`, commit, then tag and push:
    `git tag v1.2.3 && git push --tags`. CI builds the four binaries and creates the GitHub
-   release with generated notes.
+   release with generated notes. It stops if the tag doesn't match both versions.
 2. Sign it: `.\scripts\sign-release.ps1 v1.2.3`. This takes the binaries from the tag's CI run,
    checks that the run built the commit your local tag points to and that the release's files
    are byte-for-byte the same, then signs an `update-<platform>.json` for each and uploads them

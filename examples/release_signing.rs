@@ -14,6 +14,7 @@
 #[allow(dead_code)]
 mod manifest;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -31,6 +32,22 @@ fn key_path() -> Result<PathBuf, String> {
         .join("update-signing.key"))
 }
 
+/// Creates `path`, readable by this user only. (On Windows the user profile
+/// is already closed to other users.)
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    let mut dir = std::fs::DirBuilder::new();
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        dir.mode(0o700);
+        file.mode(0o600);
+    }
+    dir.recursive(true).create(path.parent().unwrap())?;
+    file.open(path)?.write_all(contents.as_bytes())
+}
+
 fn keygen() -> Result<(), String> {
     let path = key_path()?;
     if path.exists() {
@@ -42,8 +59,7 @@ fn keygen() -> Result<(), String> {
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
 
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&path, manifest::to_hex(&secret)).map_err(|e| e.to_string())?;
+    write_private(&path, &manifest::to_hex(&secret)).map_err(|e| e.to_string())?;
     let public = SigningKey::from_bytes(&secret).verifying_key();
     std::fs::write(PUBLIC_KEY_FILE, manifest::to_hex(public.as_bytes()))
         .map_err(|e| e.to_string())?;

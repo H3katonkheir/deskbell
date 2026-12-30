@@ -16,6 +16,8 @@
 //! * If the user moves the cursor more than `move_threshold` pixels while an
 //!   agent holds the lease, the lease is revoked. The next time that agent
 //!   requests the mouse it goes to the *front* of the queue.
+//! * An injected action checks before each of its steps that it may go on
+//!   (`check_action`), so losing the lease stops it partway.
 //! * While the user is in a full-screen app (`set_fullscreen`) the bell is
 //!   hidden, so nobody could answer: waiting and new requests are declined.
 //!   A lease that was already granted runs on.
@@ -403,14 +405,22 @@ impl Broker {
     /// injected actions is attributed to the user.
     pub fn on_cursor(&mut self, pos: (i32, i32), now: Instant) {
         self.cursor = Some(pos);
-        let suppressed = self.acting > 0
-            || self.suppress_until.is_some_and(|t| now < t)
-            || self.grace_until.is_some_and(|t| now < t);
+        // This sample may be from before or halfway through one of our own
+        // moves. The anchor stays where the action put the cursor, so movement
+        // by the user is still noticed by `check_action` or a later sample.
+        if self.acting > 0 || self.suppress_until.is_some_and(|t| now < t) {
+            return;
+        }
+        self.judge_cursor(pos, now);
+    }
+
+    /// Attribute any distance between the cursor and the anchor to the user.
+    fn judge_cursor(&mut self, pos: (i32, i32), now: Instant) {
         match self.anchor {
             None => self.anchor = Some(pos),
             Some(a) if moved_more_than(a, pos, self.settings.move_threshold) => {
                 self.anchor = Some(pos);
-                if !suppressed {
+                if self.grace_until.is_none_or(|t| now >= t) {
                     self.user_activity(now);
                 }
             }
@@ -457,13 +467,39 @@ impl Broker {
         }
     }
 
-    /// Called after an injected mouse action with the resulting cursor position.
-    pub fn end_action(&mut self, pos: Option<(i32, i32)>, now: Instant) {
-        self.acting = self.acting.saturating_sub(1);
+    /// Called before every step of an action: may it go on? `pos` is the
+    /// cursor position in movement detection mode, where only the action itself
+    /// can tell the user's movement from its own; in hardware detection mode
+    /// it's `None` (see [`Self::on_user_input`]).
+    pub fn check_action(
+        &mut self,
+        session: &str,
+        pos: Option<(i32, i32)>,
+        now: Instant,
+    ) -> Result<(), Status> {
         if let Some(p) = pos {
             self.cursor = Some(p);
-            self.anchor = Some(p);
+            self.judge_cursor(p, now);
         }
+        self.tick(now);
+        match &self.holder {
+            Some(l) if l.session == session => Ok(()),
+            _ => Err(self.status(session, now)),
+        }
+    }
+
+    /// The running action moved the cursor from `before` to `after`. What the
+    /// user had moved it until then still counts: a drag is many small moves,
+    /// and each would otherwise wipe out the user's push against it.
+    pub fn action_moved_cursor(&mut self, before: (i32, i32), after: (i32, i32)) {
+        let a = self.anchor.unwrap_or(before);
+        self.cursor = Some(after);
+        self.anchor = Some((after.0 - (before.0 - a.0), after.1 - (before.1 - a.1)));
+    }
+
+    /// Called after an injected action.
+    pub fn end_action(&mut self, now: Instant) {
+        self.acting = self.acting.saturating_sub(1);
         self.suppress_until = Some(now + ACTION_GRACE);
     }
 
@@ -740,8 +776,9 @@ mod tests {
         b.user_allow(t);
         let t1 = t + s(5);
         b.begin_action("a", t1).unwrap();
+        b.action_moved_cursor((100, 100), (800, 600));
         b.on_cursor((800, 600), t1);
-        b.end_action(Some((800, 600)), t1);
+        b.end_action(t1);
         b.on_cursor((800, 600), t1 + Duration::from_millis(50));
         assert!(matches!(b.status("a", t1), Status::Holding { .. }));
         b.on_cursor((820, 640), t1 + s(1));
@@ -751,6 +788,92 @@ mod tests {
                 last: Some(Ended::RevokedByMovement)
             }
         );
+    }
+
+    #[test]
+    fn user_movement_during_an_action_stops_it() {
+        let (mut b, t) = broker();
+        b.request("a", "A", "x", t);
+        b.user_allow(t);
+        let t1 = t + s(5);
+        b.begin_action("a", t1).unwrap();
+        b.action_moved_cursor((100, 100), (800, 600));
+        assert!(b.check_action("a", Some((803, 600)), t1).is_ok());
+        // The monitor's sample alone can't tell, and must not hide it either.
+        b.on_cursor((830, 600), t1);
+        assert_eq!(
+            b.check_action("a", Some((830, 600)), t1),
+            Err(Status::Idle {
+                last: Some(Ended::RevokedByMovement)
+            })
+        );
+    }
+
+    #[test]
+    fn a_slow_push_adds_up_across_the_steps_of_a_drag() {
+        let (mut b, t) = broker();
+        b.request("a", "A", "x", t);
+        b.user_allow(t);
+        let t1 = t + s(5);
+        b.begin_action("a", t1).unwrap();
+        let mut stopped_at = None;
+        for i in 1..=12 {
+            // The user pushes 3 px against every step.
+            let landed = (100 + i * 50, 100);
+            let before = if i == 1 {
+                (100, 100)
+            } else {
+                (landed.0 - 50, 103)
+            };
+            b.action_moved_cursor(before, landed);
+            if b.check_action("a", Some((landed.0, 103)), t1).is_err() {
+                stopped_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(stopped_at, Some(3)); // 9 px, over the threshold of 8
+    }
+
+    #[test]
+    fn movement_right_after_an_action_is_noticed() {
+        let (mut b, t) = broker();
+        b.request("a", "A", "x", t);
+        b.user_allow(t);
+        let t1 = t + s(5);
+        b.begin_action("a", t1).unwrap();
+        b.end_action(t1);
+        // Too early to judge, but not forgotten...
+        b.on_cursor((150, 100), t1 + ACTION_GRACE / 2);
+        assert!(matches!(b.status("a", t1), Status::Holding { .. }));
+        // ...neither by the next action nor by the next sample.
+        b.on_cursor((150, 100), t1 + ACTION_GRACE);
+        assert!(matches!(b.status("a", t1), Status::Idle { .. }));
+    }
+
+    #[test]
+    fn actions_stop_when_the_lease_ends() {
+        let (mut b, t) = broker();
+        b.request("a", "A", "x", t);
+        b.user_allow(t);
+        b.begin_action("a", t + s(59)).unwrap();
+        assert!(b.check_action("a", None, t + s(59)).is_ok());
+        assert_eq!(
+            b.check_action("a", None, t + s(60)),
+            Err(Status::Idle {
+                last: Some(Ended::Expired)
+            })
+        );
+    }
+
+    #[test]
+    fn grace_period_also_applies_during_actions() {
+        let (mut b, t) = broker();
+        b.request("a", "A", "x", t);
+        b.user_allow(t);
+        b.begin_action("a", t).unwrap();
+        let hand = t + Duration::from_millis(500);
+        assert!(b.check_action("a", Some((150, 150)), hand).is_ok());
+        assert!(b.check_action("a", Some((150, 150)), t + s(2)).is_ok());
     }
 
     #[test]

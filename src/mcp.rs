@@ -402,6 +402,15 @@ fn call_tool(shared: &Shared, caller: &Caller, name: &str, args: &Value) -> Opti
                     ))
                 }
                 Err(PerformError::NoLease(st)) => error(describe(&st)),
+                Err(PerformError::Stopped { status, typed }) => {
+                    let done = typed
+                        .map(|(n, of)| format!(" after typing {n} of {of} characters"))
+                        .unwrap_or_default();
+                    error(format!(
+                        "STOPPED partway{done}: you lost control while this was running. {}",
+                        describe(&status)
+                    ))
+                }
                 Err(PerformError::Input(e)) => error(e),
             },
         },
@@ -508,7 +517,8 @@ fn tool_list() -> Value {
             "description": "Press a key or shortcut, e.g. \"enter\", \"ctrl+s\", \"ctrl+shift+t\", \"alt+tab\", \
                 \"pagedown\", \"f5\". Modifiers: ctrl, shift, alt (option), meta (win/cmd). Named keys: enter, \
                 tab, esc, backspace, delete, space, up, down, left, right, home, end, pageup, pagedown, f1-f12; \
-                otherwise a single character. Requires the lease.",
+                otherwise a single character (on its own it is typed as given, e.g. \"A\" or \"+\"). \
+                Requires the lease.",
             "inputSchema": { "type": "object", "properties": {
                 "keys": { "type": "string", "description": "Key or '+'-separated combination." },
                 "repeat": { "type": "integer", "minimum": 1, "maximum": 50, "default": 1, "description": "Press it this many times." }
