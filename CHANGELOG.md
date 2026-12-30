@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Dependencies updated for published security advisories (tiny_http, serde_json,
+  curve25519-dalek).
 - One invalid value in the settings file no longer resets every setting. The
   others are kept, automatic allowing stays off if its value can't be read, and
   the settings window opens to say what was wrong. Settings are now saved in
