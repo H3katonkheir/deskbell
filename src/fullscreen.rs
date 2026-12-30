@@ -144,15 +144,20 @@ mod platform {
     /// apps aren't affected: their foreground window is an `ApplicationFrameWindow`.
     unsafe fn is_shell_or_own(hwnd: HWND) -> bool {
         unsafe {
-            let pid = process_of(hwnd);
-            let shell = GetShellWindow();
-            if pid == GetCurrentProcessId() || (!shell.is_null() && pid == process_of(shell)) {
-                return true;
-            }
             let mut buf = [0u16; 64];
             let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
-            String::from_utf16_lossy(&buf[..len]) == "Windows.UI.Core.CoreWindow"
+            let class = String::from_utf16_lossy(&buf[..len]);
+            let pid = process_of(hwnd);
+            let shell = GetShellWindow();
+            let in_shell_process = !shell.is_null() && pid == process_of(shell);
+            pid == GetCurrentProcessId() || is_shell_ui(&class, in_shell_process)
         }
+    }
+
+    /// File Explorer's folder windows (`CabinetWClass`) usually live in the
+    /// shell's process, but they are an app: F11 makes them full screen.
+    fn is_shell_ui(class: &str, in_shell_process: bool) -> bool {
+        class == "Windows.UI.Core.CoreWindow" || (in_shell_process && class != "CabinetWClass")
     }
 
     unsafe fn process_of(hwnd: HWND) -> u32 {
@@ -203,6 +208,15 @@ mod platform {
             assert!(covers(&r(1912, -8, 3848, 1088), &m));
             assert!(!covers(&r(1912, -8, 3848, 1040), &m)); // taskbar visible
             assert!(!covers(&r(0, 0, 1920, 1080), &m)); // another monitor
+        }
+
+        #[test]
+        fn file_explorer_is_an_app_but_the_desktop_is_not() {
+            assert!(!is_shell_ui("CabinetWClass", true));
+            assert!(is_shell_ui("Progman", true));
+            assert!(is_shell_ui("XamlExplorerHostIslandWindow", true));
+            assert!(is_shell_ui("Windows.UI.Core.CoreWindow", false));
+            assert!(!is_shell_ui("Chrome_WidgetWin_1", false));
         }
 
         #[test]
