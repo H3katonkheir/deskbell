@@ -8,6 +8,7 @@
 //! * macOS / Linux: `~/.local/bin/deskbell` (plus an app-launcher entry on Linux).
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::autostart::{self, plain};
@@ -161,16 +162,35 @@ fn remove_binaries(target: &Path) -> Vec<String> {
         return Vec::new();
     };
     let binary = binary.to_string_lossy();
+    // The binary itself doesn't depend on being able to list the folder.
+    let mut files = vec![target.to_path_buf()];
     let mut notes = Vec::new();
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if (name == binary || is_leftover(&name, &binary))
-            && let Err(e) = remove_binary(&entry.path())
+    let leftovers = fs::read_dir(dir).and_then(|entries| {
+        entries
+            .map(|entry| entry.map(|e| e.path()))
+            .filter(|path| match path {
+                Ok(path) => path
+                    .file_name()
+                    .is_some_and(|n| is_leftover(&n.to_string_lossy(), &binary)),
+                Err(_) => true,
+            })
+            .collect::<std::io::Result<Vec<_>>>()
+    });
+    match leftovers {
+        Ok(leftovers) => files.extend(leftovers),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => notes.push(format!(
+            "Could not look for leftover files in {}: {e}",
+            plain(dir)
+        )),
+    }
+    for file in files {
+        if let Err(e) = remove_binary(&file)
+            && e.kind() != ErrorKind::NotFound
         {
             notes.push(format!(
                 "Could not remove {} ({e}); close deskbell and agents using it, then delete it",
-                plain(&entry.path())
+                plain(&file)
             ));
         }
     }

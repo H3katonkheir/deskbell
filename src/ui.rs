@@ -1343,6 +1343,31 @@ impl BellApp {
         ui.weak("Agents ring this bell to ask for your mouse and keyboard.");
     }
 
+    /// Applies and saves the settings as shown in the form.
+    fn save_draft(&mut self) {
+        let new = self.draft.clone();
+        let mut cfg = self.shared.config.lock().unwrap();
+        let pos = cfg.window_pos;
+        *cfg = Config {
+            window_pos: pos,
+            ..new
+        };
+        let msg = match cfg.save() {
+            Ok(()) => {
+                self.config_problems.clear();
+                "Saved".to_string()
+            }
+            Err(e) => format!("Could not save: {e}"),
+        };
+        let settings = cfg.broker_settings();
+        let auto_update = cfg.auto_update;
+        drop(cfg);
+        self.shared.with(|b, now| b.update_settings(settings, now));
+        self.updates
+            .send(crate::update::Request::SetAutomatic(auto_update));
+        self.saved_msg = Some((msg, Instant::now()));
+    }
+
     fn settings_footer(&mut self, ui: &mut egui::Ui) {
         let shared = self.shared.clone();
         ui.horizontal(|ui| {
@@ -1360,27 +1385,7 @@ impl BellApp {
             };
             let save = egui::Button::new(egui::RichText::new("Save").strong()).fill(fill);
             if ui.add_enabled(dirty, save).clicked() {
-                let new = self.draft.clone();
-                let mut cfg = shared.config.lock().unwrap();
-                let pos = cfg.window_pos;
-                *cfg = Config {
-                    window_pos: pos,
-                    ..new
-                };
-                let msg = match cfg.save() {
-                    Ok(()) => {
-                        self.config_problems.clear();
-                        "Saved".to_string()
-                    }
-                    Err(e) => format!("Could not save: {e}"),
-                };
-                let settings = cfg.broker_settings();
-                let auto_update = cfg.auto_update;
-                drop(cfg);
-                shared.with(|b, now| b.update_settings(settings, now));
-                self.updates
-                    .send(crate::update::Request::SetAutomatic(auto_update));
-                self.saved_msg = Some((msg, Instant::now()));
+                self.save_draft();
             }
             if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
                 self.draft = shared.config.lock().unwrap().clone();
@@ -1415,14 +1420,7 @@ impl BellApp {
                 }
                 ui.weak("Check the settings below, then save them.");
                 if ui.button("Save these settings").clicked() {
-                    let result = shared.config.lock().unwrap().save();
-                    self.saved_msg = Some(match result {
-                        Ok(()) => {
-                            self.config_problems.clear();
-                            ("Saved".to_owned(), Instant::now())
-                        }
-                        Err(e) => (format!("Could not save: {e}"), Instant::now()),
-                    });
+                    self.save_draft();
                 }
             });
         }
