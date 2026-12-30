@@ -19,6 +19,9 @@ for computer-use / GUI automation tasks while you're also working.
   requests are granted without asking (as soon as you've left the mouse alone for 2 s);
   agents still take turns and moving the mouse still takes control back.
   Software-generated clicks can't toggle it, and it's always off when deskbell starts.
+- While you're in a **full-screen app** (a game, a video, a presentation) the bell disappears
+  and requests are declined automatically; the agent is told why. Can be turned off in the
+  settings.
 - When nothing has happened for **30 s** (configurable, can be turned off) the bell fades to a
   plain outline; hovering it or a new request brings it back.
 
@@ -241,6 +244,22 @@ Settings → *How the bell knows it's you*:
   threshold from where it was after the agent's last action counts as you. Only deskbell's own
   tools are excluded, so agents must use them. Typing can't be detected in this mode.
 
+### Full-screen apps
+
+Several times a second the bell checks whether the window you're working in is full screen. If
+so, it hides (its settings window too), declines the requests that are waiting and any new ones,
+and comes back shortly after you leave full screen. An agent that already has control keeps it
+until its lease ends or you take it back.
+
+* **Windows:** the active window covers its whole monitor. Maximized windows don't count.
+* **macOS:** the frontmost window reports that it's full screen. This needs the *Accessibility*
+  permission; without it, only windows that exactly fill the display are recognised.
+* **Linux (X11):** the active window has the full-screen state set by the window manager.
+
+Only the active window counts: with a full-screen video on one monitor while you work on another,
+the bell stays visible. To switch all this off, use Settings → *Behaviour* → *Hide and decline
+requests while I'm in a full-screen app*.
+
 ## Things to be aware of
 
 * **It's a courtesy protocol, not a security boundary.** An agent that has its own input
@@ -264,8 +283,7 @@ Settings → *How the bell knows it's you*:
 * **Screens and scaling.** Agents usually work from screenshots, which may be scaled. Use
   `get_screen_info` to calibrate. Multi-monitor setups with mixed DPI are only lightly tested.
 * **macOS** needs *Accessibility* permission (System Settings → Privacy & Security →
-  Accessibility) for the injected input. The bell may not show over full-screen apps or on other
-  Spaces.
+  Accessibility) for the injected input. The bell may not show on other Spaces.
 * **Linux:** X11 sessions work. On native **Wayland**, apps can't read the global cursor
   position or place always-on-top windows, so the widget forces XWayland; even then cursor
   tracking only works over X11 windows. Treat Wayland as unsupported for now.
@@ -288,7 +306,7 @@ cargo run       # start the widget (debug build has a console window on Windows)
 
 Source layout: `broker.rs` (pure state machine), `state.rs` (shared state + waiting),
 `input.rs` (cursor monitor + enigo actions + key parsing), `hook.rs` (Windows physical-vs-injected
-input detection), `mcp.rs` (protocol + tools), `http.rs` (Streamable HTTP endpoint),
+input detection), `fullscreen.rs` (full-screen app detection), `mcp.rs` (protocol + tools), `http.rs` (Streamable HTTP endpoint),
 `bridge.rs` (stdio ↔ HTTP), `ui.rs` (widget + settings), `clients.rs` (MCP client install
 shortcuts), `startup.rs` (errors that stop it from starting), `update.rs` + `manifest.rs` (signed self-update), `icon.rs`, `config.rs`. The Claude
 Code plugin is `.claude-plugin/` + `skills/deskbell/SKILL.md`; check it with

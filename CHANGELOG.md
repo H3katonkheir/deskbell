@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The bell hides while you're in a full-screen app, and requests are declined
+  automatically instead of ringing (or being auto-allowed) unseen. The agent is
+  told why. On by default; Settings → Behaviour turns it off.
 - Dependencies updated for published security advisories (tiny_http, serde_json,
   curve25519-dalek).
 - One invalid value in the settings file no longer resets every setting. The

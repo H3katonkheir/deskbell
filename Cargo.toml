@@ -34,9 +34,15 @@ winit = { version = "0.30.13", default-features = false, features = ["x11"] }
 # Already pulled in by winit; used to check for a missing library before winit panics.
 xkbcommon-dl = { version = "0.4.2", features = ["x11"] }
 
-# Monitor list for restoring the window position; already pulled in by enigo.
+# Monitor list for restoring the window position, full-screen detection; already pulled in by enigo.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+raw-window-handle = "0.6.2"
 x11rb = { version = "0.13.2", features = ["randr"] }
+
+# Full-screen detection; already pulled in by enigo.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.1"
+core-graphics = "0.25.0"
 
 # Low-level mouse hook: tells hardware input apart from software-injected input.
 [target.'cfg(windows)'.dependencies]

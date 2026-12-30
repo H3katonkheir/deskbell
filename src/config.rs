@@ -61,6 +61,8 @@ pub struct Config {
     pub simplify_when_idle: bool,
     /// Seconds without activity or hovering before the bell is simplified.
     pub simplify_after_secs: u64,
+    /// While the user is in a full-screen app, hide the bell and decline requests.
+    pub hide_in_fullscreen: bool,
     /// Look for a new version once a day (installing is always a click).
     pub auto_update: bool,
     /// Last window position (physical pixels; points on macOS), restored on start.
@@ -82,6 +84,7 @@ impl Default for Config {
             theme: Theme::System,
             simplify_when_idle: true,
             simplify_after_secs: 30,
+            hide_in_fullscreen: true,
             auto_update: true,
             window_pos: None,
         }
