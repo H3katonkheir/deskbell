@@ -500,6 +500,7 @@ dependencies = [
  "eframe",
  "enigo",
  "getrandom 0.4.3",
+ "libc",
  "raw-window-handle",
  "serde",
  "serde_json",

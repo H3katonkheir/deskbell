@@ -265,7 +265,8 @@ Settings → *How the bell knows it's you*:
 * **Locked screen / screensaver / UAC prompts:** injected input won't reach secure desktops.
 * **Localhost API:** the HTTP endpoint only binds to `127.0.0.1` and rejects requests from web
   pages (exact Host/Origin checks against DNS rebinding, and JSON-only POSTs so browsers can't
-  send them without asking), but any local process can talk to it.
+  send them without asking). It serves only programs running under your own user account (or
+  root); other accounts on the computer are refused. Any of your own programs can talk to it.
 * **Startup:** switch on *Start deskbell when I log in* in settings if you want the bell always
   present. The stdio bridge also starts it on demand.
 
@@ -282,7 +283,8 @@ cargo run       # start the widget (debug build has a console window on Windows)
 Source layout: `broker.rs` (pure state machine), `state.rs` (shared state + waiting),
 `input.rs` (cursor monitor + enigo actions + key parsing), `hook.rs` (Windows physical-vs-injected
 input detection), `mcp.rs` (protocol + tools), `http.rs` (Streamable HTTP endpoint),
-`bridge.rs` (stdio ↔ HTTP), `ui.rs` (widget + settings), `clients.rs` (MCP client install
+`peer.rs` (which user a connection comes from), `bridge.rs` (stdio ↔ HTTP), `turns.rs` (keeps
+actions in order), `ui.rs` (widget + settings), `clients.rs` (MCP client install
 shortcuts), `update.rs` + `manifest.rs` (signed self-update), `icon.rs`, `config.rs`. The Claude
 Code plugin is `.claude-plugin/` + `skills/deskbell/SKILL.md`; check it with
 `claude plugin validate .`.

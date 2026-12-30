@@ -3,7 +3,7 @@
 
 use crate::broker::{Ended, GrantReason, Status};
 use crate::input::{self, Action, MouseButton, PerformError};
-use crate::state::Shared;
+use crate::state::{Caller, Shared};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -16,6 +16,9 @@ const MAX_COORD: i32 = 100_000;
 const MAX_SCROLL: i32 = 100;
 pub const MAX_AGENT_CHARS: usize = 60;
 const MAX_TASK_CHARS: usize = 300;
+/// The notification a client sends when it gives up on a call.
+pub const CANCELLED: &str = "notifications/cancelled";
+const NOT_RUN: &str = "Not run: the call was cancelled.";
 
 /// Text an agent chose that the bell shows the user (its name, its task), as
 /// a single line: control characters (newlines included) and bidi overrides
@@ -91,7 +94,22 @@ pub fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
 
 /// Handle one JSON-RPC message for an established session.
 /// Returns `None` for notifications / responses (nothing to send back).
-pub fn handle(shared: &Shared, session: &str, msg: &Value) -> Option<Value> {
+///
+/// `connected` tells whether the client is still there to get the answer.
+pub fn handle(
+    shared: &Shared,
+    session: &str,
+    msg: &Value,
+    connected: &dyn Fn() -> bool,
+) -> Option<Value> {
+    let calls = shared.sessions.lock().unwrap().get(session)?.calls.clone();
+    if msg.get("method").and_then(Value::as_str) == Some(CANCELLED) {
+        if let Some(id) = msg.pointer("/params/requestId") {
+            calls.cancel(id);
+            shared.wake();
+        }
+        return None;
+    }
     let id = msg.get("id")?.clone();
     let Some(method) = msg.get("method").and_then(Value::as_str) else {
         return None; // a response from the client; we never send requests
@@ -104,7 +122,17 @@ pub fn handle(shared: &Shared, session: &str, msg: &Value) -> Option<Value> {
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match call_tool(shared, session, name, &args) {
+            let caller = Caller {
+                session,
+                id: &id,
+                calls,
+                connected,
+            };
+            let result = call_tool(shared, &caller, name, &args);
+            if caller.calls.finish(&id) {
+                return None; // cancelled: the client expects no answer
+            }
+            match result {
                 Some(r) => rpc_result(&id, r),
                 None => rpc_error(&id, -32602, &format!("Unknown tool: {name}")),
             }
@@ -256,7 +284,18 @@ fn parse_action(name: &str, args: &Value) -> Result<Option<Action>, String> {
     }))
 }
 
-fn call_tool(shared: &Shared, session: &str, name: &str, args: &Value) -> Option<Value> {
+/// Tools that move the mouse or press keys, so their order matters.
+pub fn is_action(tool: &str) -> bool {
+    tool.starts_with("mouse_") || matches!(tool, "type_text" | "press_keys")
+}
+
+fn call_tool(shared: &Shared, caller: &Caller, name: &str, args: &Value) -> Option<Value> {
+    let session = caller.session;
+    // Joining the line comes first, to keep the order of arrival.
+    let turn = is_action(name).then(|| caller.calls.turns.take(caller.id));
+    if caller.cancelled() {
+        return Some(error(NOT_RUN));
+    }
     Some(match name {
         "request_control" => {
             let task = args
@@ -285,7 +324,7 @@ fn call_tool(shared: &Shared, session: &str, name: &str, args: &Value) -> Option
                 }
                 s.display_name()
             };
-            let st = shared.request_and_wait(session, &agent, &task, Duration::from_secs(wait));
+            let st = shared.request_and_wait(caller, &agent, &task, Duration::from_secs(wait));
             text(describe(&st))
         }
         "renew_control" => match shared.with(|b, now| b.renew(session, now)) {
@@ -335,6 +374,9 @@ fn call_tool(shared: &Shared, session: &str, name: &str, args: &Value) -> Option
         _ => match parse_action(name, args) {
             Err(e) => error(e),
             Ok(None) => return None,
+            Ok(Some(_)) if turn.as_ref().is_some_and(|t| !t.wait()) || caller.gone() => {
+                error(NOT_RUN)
+            }
             Ok(Some(action)) => match input::perform(shared, session, &action) {
                 Ok((x, y)) => {
                     let left = shared

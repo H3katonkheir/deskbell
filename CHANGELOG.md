@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- A request the agent has cancelled, or whose connection has closed, leaves
+  the queue instead of ringing on and being allowed later.
+- Actions an agent sends together run one at a time, in the order sent.
+- The local endpoint only serves the user running the bell, not other accounts
+  on the computer. Agents that are already set up need no changes.
+- Requests over 1 MB are refused, and at most 64 calls run at the same time.
+- Sessions unused for a day are dropped.
+- After the bell restarts, calls that reconnect together share one session, so
+  an agent no longer loses control it was just given.
+- `deskbell mcp` turns replies that aren't valid MCP answers into proper errors.
+
 ## v1.0.1 (2026-11-24)
 
 - Fix: the bell could start off screen on setups with monitors at different

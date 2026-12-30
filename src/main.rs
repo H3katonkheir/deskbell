@@ -14,7 +14,9 @@ mod input;
 mod install;
 mod manifest;
 mod mcp;
+mod peer;
 mod state;
+mod turns;
 mod ui;
 mod update;
 #[cfg(windows)]
