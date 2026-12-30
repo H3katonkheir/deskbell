@@ -57,6 +57,8 @@ Tell the user in chat that you've rung the bell and what for. Then handle the re
   `press_keys` for keys and shortcuts (`"enter"`, `"tab"`, `"ctrl+s"`, `"ctrl+shift+t"`).
   Never type when you aren't sure which window has focus: keystrokes in the wrong window can
   do real damage. Be extra careful with destructive shortcuts (`alt+f4`, `ctrl+w`, `delete`).
+- If a result starts with `STOPPED partway`, you lost control in the middle of that action. Stop,
+  and before continuing later take a screenshot to see how far it got; don't just repeat it.
 - Re-take a screenshot after anything that changes the UI before acting on old coordinates.
 - Never click the bell widget yourself (it sits in a screen corner, by default bottom-right).
   On Windows it ignores software-generated clicks; elsewhere it can't tell, so this is on you.

@@ -37,6 +37,9 @@ mod fallback {
     pub fn last_button_was_injected() -> bool {
         false
     }
+    pub fn keyboard_active() -> bool {
+        false
+    }
     pub fn totals() -> (u64, u64) {
         (0, 0)
     }
@@ -79,6 +82,7 @@ mod win {
     static LAST_X: AtomicI32 = AtomicI32::new(0);
     static LAST_Y: AtomicI32 = AtomicI32::new(0);
     static LAST_BUTTON_INJECTED: AtomicBool = AtomicBool::new(false);
+    static KEYBOARD_ACTIVE: AtomicBool = AtomicBool::new(false);
     static TOTAL_HW: AtomicU64 = AtomicU64::new(0);
     static TOTAL_INJECTED: AtomicU64 = AtomicU64::new(0);
 
@@ -207,6 +211,7 @@ mod win {
                     }
                     let mut hook = install_mouse();
                     let mut key_hook = install_keyboard();
+                    KEYBOARD_ACTIVE.store(!key_hook.is_null(), Relaxed);
                     let _ = tx.send(!hook.is_null());
                     if hook.is_null() {
                         return;
@@ -218,6 +223,7 @@ mod win {
                         if msg.message == WM_TIMER {
                             reinstall(&mut hook, install_mouse);
                             reinstall(&mut key_hook, install_keyboard);
+                            KEYBOARD_ACTIVE.store(!key_hook.is_null(), Relaxed);
                         }
                     }
                     UnhookWindowsHookEx(hook);
@@ -249,6 +255,12 @@ mod win {
     /// Whether the most recent button press/release was software-generated.
     pub fn last_button_was_injected() -> bool {
         LAST_BUTTON_INJECTED.load(Relaxed)
+    }
+
+    /// Whether typing can be detected: the keyboard hook can fail to install
+    /// even though the mouse hook works.
+    pub fn keyboard_active() -> bool {
+        KEYBOARD_ACTIVE.load(Relaxed)
     }
 
     /// (hardware events, injected events) since start.
