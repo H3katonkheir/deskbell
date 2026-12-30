@@ -197,7 +197,7 @@ fn handle(mut req: Request, shared: &Shared, port: u16) {
                 return refuse(req, 413, "request too large");
             }
             let session = get_header(&req, SESSION_HEADER).map(str::to_string);
-            let connected = || peer::look_up(client, port) != Peer::Gone;
+            let connected = || peer::is_connected(client, port);
             let (status, out, new_session) = handle_mcp_post(shared, session, &body, &connected);
             let mut resp = match out {
                 Some(v) => json_response(status, &v),

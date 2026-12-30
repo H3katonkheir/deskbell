@@ -27,6 +27,20 @@ pub fn look_up(client: Option<SocketAddr>, port: u16) -> Peer {
     }
 }
 
+/// Whether the client can still get an answer. It may have finished sending
+/// (closed only its half of the connection) and be waiting for it.
+pub fn is_connected(client: Option<SocketAddr>, port: u16) -> bool {
+    // Windows lists that state and a closed socket alike. Closing is by far
+    // the more likely, so there it counts as gone.
+    #[cfg(windows)]
+    if let Some(a) = client
+        && matches!(win::connection(a.port(), port), Ok(Some(c)) if c.finished_sending)
+    {
+        return false;
+    }
+    look_up(client, port) != Peer::Gone
+}
+
 #[cfg(target_os = "linux")]
 fn owner(client_port: u16, port: u16) -> Peer {
     use std::os::unix::fs::MetadataExt;
@@ -43,17 +57,18 @@ fn owner(client_port: u16, port: u16) -> Peer {
     }
 }
 
-/// The user id of an established connection in `/proc/net/tcp`. Closed
-/// sockets are listed as root's, so only that state counts.
+/// The user id of a connection in `/proc/net/tcp`. Sockets no process has
+/// open any more can be listed as root's, but have no inode.
 #[cfg(target_os = "linux")]
 fn owner_in(table: &str, client_port: u16, port: u16) -> Option<u32> {
-    const ESTABLISHED: &str = "01";
+    // Established, or the client has finished sending (FIN_WAIT1 and 2).
+    const OPEN: [&str; 3] = ["01", "04", "05"];
     let ip = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
     let local = format!("{ip:08X}:{client_port:04X}");
     let remote = format!("{ip:08X}:{port:04X}");
     table.lines().skip(1).find_map(|line| {
         let f: Vec<&str> = line.split_whitespace().collect();
-        (f.len() > 7 && f[1] == local && f[2] == remote && f[3] == ESTABLISHED)
+        (f.len() > 9 && f[1] == local && f[2] == remote && OPEN.contains(&f[3]) && f[9] != "0")
             .then(|| f[7].parse().ok())
             .flatten()
     })
@@ -124,8 +139,8 @@ fn pcb_list() -> Option<Vec<u8>> {
 fn owner_in_pcb_list(table: &[u8], client_port: u16, port: u16) -> Option<u32> {
     const XSO_SOCKET: u32 = 0x1;
     const XSO_INPCB: u32 = 0x10;
+    const SS_NOFDREF: u16 = 0x1; // no process has it open any more
     const SS_ISCONNECTED: u16 = 0x2;
-    const SS_CANTSENDMORE: u16 = 0x10;
     let ip = Ipv4Addr::LOCALHOST.octets();
     let u32_at = |r: &[u8], i: usize| {
         r.get(i..i + 4)
@@ -147,7 +162,7 @@ fn owner_in_pcb_list(table: &[u8], client_port: u16, port: u16) -> Option<u32> {
             }
             XSO_SOCKET if matches => {
                 let state = u16::from_ne_bytes(record.get(26..28)?.try_into().unwrap());
-                if state & SS_ISCONNECTED != 0 && state & SS_CANTSENDMORE == 0 {
+                if state & SS_ISCONNECTED != 0 && state & SS_NOFDREF == 0 {
                     return u32_at(record, 64);
                 }
             }
@@ -163,10 +178,10 @@ use owner_in_pcb_list as owner_in;
 
 #[cfg(windows)]
 fn owner(client_port: u16, port: u16) -> Peer {
-    match win::connection_pid(client_port, port) {
+    match win::connection(client_port, port) {
         Err(()) => Peer::Unknown,
         Ok(None) => Peer::Gone,
-        Ok(Some(pid)) if win::same_user(pid) => Peer::SameUser,
+        Ok(Some(c)) if win::same_user(c.pid) => Peer::SameUser,
         Ok(Some(_)) => Peer::OtherUser,
     }
 }
@@ -178,21 +193,28 @@ mod win {
         CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, MIB_TCPROW_OWNER_PID,
-        TCP_TABLE_OWNER_PID_CONNECTIONS,
+        GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_FIN_WAIT1, MIB_TCP_STATE_FIN_WAIT2,
+        MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_CONNECTIONS,
     };
     use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
-    use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory,
+    };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     const AF_INET: u32 = 2;
 
-    /// The process that owns the client's end of the connection.
-    pub fn connection_pid(client_port: u16, port: u16) -> Result<Option<u32>, ()> {
+    /// The client's end of a connection.
+    pub struct Connection {
+        pub pid: u32,
+        pub finished_sending: bool,
+    }
+
+    pub fn connection(client_port: u16, port: u16) -> Result<Option<Connection>, ()> {
         let ip = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
         let table = table()?;
         // The layout is a row count followed by the rows, all u32 fields.
@@ -206,13 +228,21 @@ mod win {
             // SAFETY: each chunk is exactly one row, which is plain u32s.
             .map(|c| unsafe { *c.as_ptr().cast::<MIB_TCPROW_OWNER_PID>() })
             .find(|r| {
-                r.dwState == MIB_TCP_STATE_ESTAB as u32
+                [
+                    MIB_TCP_STATE_ESTAB,
+                    MIB_TCP_STATE_FIN_WAIT1,
+                    MIB_TCP_STATE_FIN_WAIT2,
+                ]
+                .contains(&(r.dwState as i32))
                     && r.dwLocalAddr == ip
                     && r.dwRemoteAddr == ip
                     && u16::from_be(r.dwLocalPort as u16) == client_port
                     && u16::from_be(r.dwRemotePort as u16) == port
             })
-            .map(|r| r.dwOwningPid))
+            .map(|r| Connection {
+                pid: r.dwOwningPid,
+                finished_sending: r.dwState != MIB_TCP_STATE_ESTAB as u32,
+            }))
     }
 
     fn table() -> Result<Vec<u32>, ()> {
@@ -240,32 +270,45 @@ mod win {
         Err(())
     }
 
-    /// Other accounts are signed in to sessions of their own. The user can
-    /// also have processes outside this session (e.g. over SSH), which only
-    /// the account tells apart.
     pub fn same_user(pid: u32) -> bool {
         // SAFETY: no arguments, can't fail.
-        let me = unsafe { GetCurrentProcessId() };
-        let same_session = session(pid).is_some_and(|s| Some(s) == session(me));
-        same_session || same_account(pid, me)
-    }
-
-    fn session(pid: u32) -> Option<u32> {
-        let mut id = 0;
-        // SAFETY: plain Win32 call.
-        (unsafe { ProcessIdToSessionId(pid, &mut id) } != 0).then_some(id)
-    }
-
-    fn same_account(a: u32, b: u32) -> bool {
-        let (Some(a), Some(b)) = (token_user(a), token_user(b)) else {
+        let Some(me) = token_user(unsafe { GetCurrentProcessId() }) else {
             return false;
         };
-        // SAFETY: both buffers hold a TOKEN_USER whose SID is in the same buffer.
+        let me = sid(&me);
+        match token_user(pid) {
+            // SAFETY: both are valid SIDs in live buffers.
+            Some(other) => unsafe { EqualSid(sid(&other), me) != 0 },
+            // The user's own elevated programs don't let us look; the
+            // system's process list still names their account.
+            None => listed_as(pid, me),
+        }
+    }
+
+    /// The SID in a `token_user` buffer, valid as long as the buffer.
+    fn sid(token_user: &[u64]) -> PSID {
+        // SAFETY: the buffer holds a TOKEN_USER and is aligned for it.
+        unsafe { (*token_user.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+
+    /// Whether the system's process list says `pid` belongs to `user`. For
+    /// processes of other accounts it may not give one.
+    fn listed_as(pid: u32, user: PSID) -> bool {
+        let mut list: *mut WTS_PROCESS_INFOW = std::ptr::null_mut();
+        let mut count = 0;
+        // SAFETY: on success `list` points to `count` entries until it's
+        // freed, and each SID in them is null or valid.
         unsafe {
-            EqualSid(
-                (*a.as_ptr().cast::<TOKEN_USER>()).User.Sid,
-                (*b.as_ptr().cast::<TOKEN_USER>()).User.Sid,
-            ) != 0
+            if WTSEnumerateProcessesW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut list, &mut count) == 0 {
+                return false;
+            }
+            let found = std::slice::from_raw_parts(list, count as usize)
+                .iter()
+                .any(|p| {
+                    p.ProcessId == pid && !p.pUserSid.is_null() && EqualSid(p.pUserSid, user) != 0
+                });
+            WTSFreeMemory(list.cast());
+            found
         }
     }
 
@@ -310,10 +353,12 @@ mod win {
         #[test]
         fn accounts_are_compared() {
             let me = std::process::id();
-            assert!(same_account(me, me));
-            assert!(session(me).is_some());
-            // The System process: session 0, and not ours to open.
-            assert!(!same_account(4, me));
+            assert!(same_user(me));
+            let user = token_user(me).unwrap();
+            assert!(listed_as(me, sid(&user)));
+            // The System process.
+            assert!(!same_user(4));
+            assert!(!listed_as(4, sid(&user)));
         }
     }
 }
@@ -339,9 +384,14 @@ mod tests {
         assert_eq!(look_up(Some(addr), port), Peer::SameUser);
         // Not a connection to this port.
         assert_eq!(look_up(Some(addr), port ^ 1), Peer::Gone);
+        assert!(is_connected(Some(addr), port));
+        // Finished sending, but still able to get an answer.
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(look_up(Some(addr), port), Peer::SameUser);
+        assert_eq!(is_connected(Some(addr), port), !cfg!(windows));
         drop(client);
         let deadline = Instant::now() + Duration::from_secs(5);
-        while look_up(Some(addr), port) != Peer::Gone {
+        while is_connected(Some(addr), port) {
             assert!(Instant::now() < deadline, "still listed after closing");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -351,14 +401,15 @@ mod tests {
     #[test]
     fn reads_the_owner_from_proc() {
         let ip = format!("{:08X}", u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()));
-        let row = |state: &str, uid: u32| {
+        let row = |state: &str, uid: u32, inode: u32| {
             format!(
-                "header\n   1: {ip}:C350 {ip}:B8D9 {state} 00000000:00000000 00:00000000 00000000 {uid} 0 123 1\n"
+                "header\n   1: {ip}:C350 {ip}:B8D9 {state} 00000000:00000000 00:00000000 00000000 {uid} 0 {inode} 1\n"
             )
         };
-        assert_eq!(owner_in(&row("01", 1001), 50000, 47321), Some(1001));
-        assert_eq!(owner_in(&row("05", 0), 50000, 47321), None);
-        assert_eq!(owner_in(&row("01", 1001), 50001, 47321), None);
+        assert_eq!(owner_in(&row("01", 1001, 123), 50000, 47321), Some(1001));
+        assert_eq!(owner_in(&row("05", 1001, 123), 50000, 47321), Some(1001));
+        assert_eq!(owner_in(&row("05", 0, 0), 50000, 47321), None);
+        assert_eq!(owner_in(&row("01", 1001, 123), 50001, 47321), None);
         assert_eq!(owner_in("header\n", 50000, 47321), None);
     }
 
@@ -395,11 +446,13 @@ mod tests {
             record(24, 0, &[]),
             connection(47321, 50000, 0x2, 7), // our own end
             connection(50000, 47321, 0x2, 501),
-            connection(50001, 47321, 0x30, 502), // closing
+            connection(50001, 47321, 0x39, 501), // closed
+            connection(50003, 47321, 0x12, 501), // finished sending
         ]
         .concat();
         assert_eq!(owner_in_pcb_list(&table, 50000, 47321), Some(501));
         assert_eq!(owner_in_pcb_list(&table, 50001, 47321), None);
+        assert_eq!(owner_in_pcb_list(&table, 50003, 47321), Some(501));
         assert_eq!(owner_in_pcb_list(&table, 50002, 47321), None);
         assert_eq!(owner_in_pcb_list(&table[..60], 50000, 47321), None);
         assert_eq!(owner_in_pcb_list(&[], 50000, 47321), None);

@@ -220,12 +220,15 @@ impl Shared {
         /// Asking the system about the connection is slower than a flag.
         const CHECK_CONNECTION: Duration = Duration::from_secs(1);
         let session = caller.session;
-        let number = caller.calls.requests.fetch_add(1, Ordering::SeqCst) + 1;
         let start = Instant::now();
         let deadline = start + wait;
         let mut checked = start;
         let mut waited = false;
         let mut b = self.lock();
+        // Counted and compared under the broker's lock, together with the
+        // change to the queue that goes with it.
+        let requests = &caller.calls.requests;
+        let number = requests.fetch_add(1, Ordering::SeqCst) + 1;
         let mut v0 = b.version();
         let mut st = b.request(session, agent, task, start);
         let gone = loop {
@@ -263,8 +266,12 @@ impl Shared {
         };
         // After a timeout the client may already have asked again; then the
         // request belongs to that newer call.
-        if gone && caller.calls.requests.load(Ordering::SeqCst) == number {
-            self.with(|b, now| b.release(session, now));
+        if gone {
+            self.with(|b, now| {
+                if requests.load(Ordering::SeqCst) == number {
+                    b.release(session, now);
+                }
+            });
         }
         st
     }
