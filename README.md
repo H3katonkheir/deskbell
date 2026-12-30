@@ -244,6 +244,10 @@ Settings → *How the bell knows it's you*:
   threshold from where it was after the agent's last action counts as you. Only deskbell's own
   tools are excluded, so agents must use them. Typing can't be detected in this mode.
 
+Either way, taking control back also stops an action that is still running, such as a long
+text being typed or a drag. What was already done stays done, and the agent is told how far
+it got.
+
 ### Full-screen apps
 
 Several times a second the bell checks whether the window you're working in is full screen. If
