@@ -7,6 +7,7 @@ mod bridge;
 mod broker;
 mod clients;
 mod config;
+mod fullscreen;
 mod hook;
 mod http;
 mod icon;

@@ -47,7 +47,7 @@ Tell the user in chat that you've rung the bell and what for. Then handle the re
 |---|---|
 | `GRANTED` | Start immediately. |
 | `WAITING` | Don't touch the mouse or keyboard. Call `request_control` again with the same task to keep waiting; you can do other non-input work between calls, but call at least every 2 minutes or you lose your place. |
-| `DENIED` | Stop. Don't ring again for the same task. Continue without the mouse/keyboard or ask the user what they'd prefer. |
+| `DENIED` | Stop. Don't ring again for the same task. Continue without the mouse/keyboard or ask the user what they'd prefer. If it says *declined automatically* (the user is in a full-screen app), they never saw the request: don't ring in a loop, ask them to tell you when they've left full screen. |
 
 ## While you have control
 
