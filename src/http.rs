@@ -254,6 +254,7 @@ fn status_json(shared: &Shared) -> Value {
             "queue": b.queue().iter().map(|r| json!({ "agent": r.agent, "task": r.task })).collect::<Vec<_>>(),
             "auto_grant_in_secs": b.auto_grant_in(now).map(|d| d.as_secs()),
             "cursor": b.cursor(),
+            "fullscreen": b.fullscreen(),
             "detection": if hardware { "hardware" } else { "movement" },
             "input_events": { "physical": hw_total, "software": injected_total },
         })

@@ -495,6 +495,8 @@ dependencies = [
 name = "deskbell"
 version = "1.0.1"
 dependencies = [
+ "core-foundation 0.10.1",
+ "core-graphics 0.25.0",
  "directories",
  "ed25519-dalek",
  "eframe",
