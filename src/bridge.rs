@@ -4,6 +4,7 @@
 
 use crate::http::SESSION_HEADER;
 use crate::mcp;
+use crate::turns::Turns;
 use serde_json::Value;
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
@@ -14,57 +15,91 @@ struct Bridge {
     agent: ureq::Agent,
     url: String,
     session: Mutex<Option<String>>,
+    /// Held while starting a new session, so that calls failing together share one.
+    renewing: Mutex<()>,
     /// The original initialize message, replayed if the widget restarts.
     init_msg: Mutex<Option<Value>>,
-    stdout: Mutex<std::io::Stdout>,
+    stdout: Mutex<Box<dyn Write + Send>>,
+    turns: Arc<Turns>,
 }
 
-enum PostError {
-    Unreachable(String),
-    SessionLost,
+struct Reply {
+    status: u16,
+    session: Option<String>,
+    body: String,
+}
+
+fn is_initialize(msg: &Value) -> bool {
+    msg.get("method").and_then(Value::as_str) == Some("initialize")
 }
 
 impl Bridge {
-    fn post(&self, msg: &Value) -> Result<Option<String>, PostError> {
+    fn send(&self, msg: &Value, session: Option<&str>) -> Result<Reply, String> {
         let mut req = self
             .agent
             .post(&self.url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream");
-        if let Some(s) = self.session.lock().unwrap().clone() {
+        if let Some(s) = session {
             req = req.header(SESSION_HEADER, s);
         }
-        let mut resp = req
-            .send(msg.to_string())
-            .map_err(|e| PostError::Unreachable(e.to_string()))?;
-        if resp.status().as_u16() == 404 {
-            return Err(PostError::SessionLost);
-        }
-        if let Some(s) = resp
-            .headers()
-            .get(SESSION_HEADER)
-            .and_then(|v| v.to_str().ok())
-        {
-            *self.session.lock().unwrap() = Some(s.to_string());
-        }
-        let body = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| PostError::Unreachable(e.to_string()))?;
-        Ok((!body.trim().is_empty()).then_some(body))
+        let unreachable = |e: ureq::Error| {
+            format!(
+                "The deskbell widget is not running or unreachable ({e}). Ask the user to start it."
+            )
+        };
+        let mut resp = req.send(msg.to_string()).map_err(unreachable)?;
+        Ok(Reply {
+            status: resp.status().as_u16(),
+            session: resp
+                .headers()
+                .get(SESSION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            body: resp.body_mut().read_to_string().map_err(unreachable)?,
+        })
     }
 
-    fn reinitialize(&self) -> bool {
-        *self.session.lock().unwrap() = None;
+    /// Send a message in the current session. If the widget doesn't know the
+    /// session (it has restarted), start a new one and try once more.
+    fn post(&self, msg: &Value) -> Result<Reply, String> {
+        if is_initialize(msg) {
+            let reply = self.send(msg, None)?;
+            if reply.session.is_some() {
+                *self.session.lock().unwrap() = reply.session.clone();
+            }
+            return Ok(reply);
+        }
+        let session = self.session.lock().unwrap().clone();
+        if session.is_some() {
+            let reply = self.send(msg, session.as_deref())?;
+            if reply.status != 404 {
+                return Ok(reply);
+            }
+        }
+        let session = self.renew_session(session)?;
+        self.send(msg, session.as_deref())
+    }
+
+    /// Replace a session that turned out to be `lost`, unless another call
+    /// already has. Returns the session to use.
+    fn renew_session(&self, lost: Option<String>) -> Result<Option<String>, String> {
+        let _renewing = self.renewing.lock().unwrap();
+        let current = self.session.lock().unwrap().clone();
+        if current != lost {
+            return Ok(current);
+        }
         let Some(init) = self.init_msg.lock().unwrap().clone() else {
-            return false;
+            return Ok(None); // the widget will ask for initialize
         };
-        if self.post(&init).is_err() {
-            return false;
+        let reply = self.send(&init, None)?;
+        if reply.session.is_none() {
+            return Err(refusal(&reply));
         }
         let note = serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        let _ = self.post(&note);
-        true
+        let _ = self.send(&note, reply.session.as_deref());
+        *self.session.lock().unwrap() = reply.session.clone();
+        Ok(reply.session)
     }
 
     /// Tell the widget this session is over, so a queued request or a lease
@@ -89,35 +124,100 @@ impl Bridge {
         let _ = out.flush();
     }
 
-    fn forward(&self, msg: Value) {
-        let mut result = self.post(&msg);
-        if matches!(result, Err(PostError::SessionLost)) && self.reinitialize() {
-            result = self.post(&msg);
+    fn forward(&self, msg: &Value) {
+        let result = self.post(msg);
+        // Only requests are answered, not notifications.
+        let Some(id) = msg.get("id").filter(|_| msg.get("method").is_some()) else {
+            return;
+        };
+        let answer = match result {
+            Ok(reply) => answer(id, &reply),
+            Err(why) => Some(mcp::rpc_error(id, -32000, &why)),
+        };
+        if let Some(a) = answer {
+            self.write(&a.to_string());
         }
-        match result {
-            Ok(Some(body)) => self.write(&body),
-            Ok(None) => {}
-            Err(e) => {
-                if let Some(id) = msg.get("id").filter(|_| msg.get("method").is_some()) {
-                    let why = match e {
-                        PostError::Unreachable(e) => format!(
-                            "The deskbell widget is not running or unreachable ({e}). \
-                             Ask the user to start it."
-                        ),
-                        PostError::SessionLost => "Session lost".to_string(),
-                    };
-                    self.write(&mcp::rpc_error(id, -32000, &why).to_string());
-                }
+    }
+
+    /// Handle a message from the client. Must be called in the order they arrive.
+    fn dispatch(self: &Arc<Self>, msg: Value) {
+        let method = msg.get("method").and_then(Value::as_str);
+        if method == Some("initialize") {
+            *self.init_msg.lock().unwrap() = Some(msg.clone());
+            // Must complete before anything else so the session id is known.
+            self.forward(&msg);
+            return;
+        }
+        if method == Some(mcp::CANCELLED)
+            && let Some(id) = msg.pointer("/params/requestId")
+        {
+            self.turns.cancel(id);
+        }
+        // Actions run one after the other. Asking for control and giving it
+        // back wait for the actions before them, but nothing waits for them
+        // (asking can take minutes). Everything else goes straight through,
+        // so a lease can be renewed during a long action.
+        let tool = msg
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .filter(|_| method == Some("tools/call"))
+            .unwrap_or("");
+        let action = mcp::is_action(tool);
+        let turn = (action || matches!(tool, "request_control" | "release_control"))
+            .then(|| self.turns.take(msg.get("id").unwrap_or(&Value::Null)));
+        // Tool calls can block for a long time; keep reading stdin meanwhile.
+        let bridge = self.clone();
+        std::thread::spawn(move || {
+            if turn.as_ref().is_some_and(|t| !t.wait()) {
+                return; // cancelled before it was sent
             }
-        }
+            let _turn = turn.filter(|_| action);
+            bridge.forward(&msg);
+        });
     }
 }
 
-fn widget_alive(agent: &ureq::Agent, port: u16) -> bool {
-    agent
-        .get(format!("http://127.0.0.1:{port}/status"))
-        .call()
-        .is_ok_and(|r| r.status().is_success())
+/// Why the widget (or whatever answered on its port) turned a message down.
+fn refusal(reply: &Reply) -> String {
+    let json: Option<Value> = serde_json::from_str(&reply.body).ok();
+    let why = json
+        .as_ref()
+        .and_then(|j| j.pointer("/error/message"))
+        .and_then(Value::as_str)
+        .unwrap_or(&reply.body);
+    let why = mcp::clean_label(why, 300);
+    format!("Deskbell refused the call (HTTP {}): {why}", reply.status)
+}
+
+/// What to tell the client about the request `id`, if anything. Only a real
+/// JSON-RPC answer is passed on; anything else becomes an error.
+fn answer(id: &Value, reply: &Reply) -> Option<Value> {
+    if let Ok(json) = serde_json::from_str::<Value>(&reply.body)
+        && json.get("id") == Some(id)
+        && (json.get("result").is_some() || json.get("error").is_some())
+    {
+        return Some(json);
+    }
+    if reply.status == 202 {
+        return None; // accepted without an answer: the call was cancelled
+    }
+    Some(mcp::rpc_error(id, -32000, &refusal(reply)))
+}
+
+#[derive(PartialEq)]
+enum Widget {
+    Running,
+    /// Something answers on the port, but not a bell we can use.
+    PortTaken,
+    NotRunning,
+}
+
+fn find_widget(agent: &ureq::Agent, port: u16) -> Widget {
+    match agent.get(format!("http://127.0.0.1:{port}/status")).call() {
+        Ok(r) if r.status().is_success() => Widget::Running,
+        Ok(_) => Widget::PortTaken,
+        Err(_) => Widget::NotRunning,
+    }
 }
 
 /// Windows' CreateProcess inherits every inheritable handle, including the
@@ -169,18 +269,22 @@ fn launch_widget() {
     let _ = cmd.spawn();
 }
 
-pub fn run(port: u16, agent_name: Option<String>, autostart: bool) {
-    let config = ureq::Agent::config_builder()
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(None)
         .timeout_connect(Some(Duration::from_secs(2)))
-        .build();
-    let agent: ureq::Agent = config.into();
+        .build()
+        .into()
+}
 
-    if autostart && !widget_alive(&agent, port) {
+pub fn run(port: u16, agent_name: Option<String>, autostart: bool) {
+    let agent = http_agent();
+
+    if autostart && find_widget(&agent, port) == Widget::NotRunning {
         launch_widget();
         let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline && !widget_alive(&agent, port) {
+        while Instant::now() < deadline && find_widget(&agent, port) == Widget::NotRunning {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
@@ -190,7 +294,9 @@ pub fn run(port: u16, agent_name: Option<String>, autostart: bool) {
         url: format!("http://127.0.0.1:{port}/mcp"),
         session: Mutex::new(None),
         init_msg: Mutex::new(None),
-        stdout: Mutex::new(std::io::stdout()),
+        renewing: Mutex::new(()),
+        stdout: Mutex::new(Box::new(std::io::stdout())),
+        turns: Arc::default(),
     });
 
     let stdin = std::io::stdin();
@@ -208,26 +314,193 @@ pub fn run(port: u16, agent_name: Option<String>, autostart: bool) {
                 continue;
             }
         };
-        if msg.get("method").and_then(Value::as_str) == Some("initialize") {
-            if let Some(name) = &agent_name
-                && let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut)
-            {
-                params.insert(
-                    "clientInfo".into(),
-                    serde_json::json!({ "name": name, "version": "0" }),
-                );
-            }
-            *bridge.init_msg.lock().unwrap() = Some(msg.clone());
-            // Must complete before anything else so the session id is known.
-            bridge.forward(msg);
-        } else {
-            // Tool calls can block for a long time; keep reading stdin meanwhile.
-            let b = bridge.clone();
-            std::thread::spawn(move || b.forward(msg));
+        if is_initialize(&msg)
+            && let Some(name) = &agent_name
+            && let Some(params) = msg.get_mut("params").and_then(Value::as_object_mut)
+        {
+            params.insert(
+                "clientInfo".into(),
+                serde_json::json!({ "name": name, "version": "0" }),
+            );
         }
+        bridge.dispatch(msg);
     }
     // stdin closed: the MCP client is gone. Calls still in flight die with
     // this process; deleting the session also ends any request_control
     // that is blocked waiting in the widget.
     bridge.end_session();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::tests::{serve, wait_until};
+    use serde_json::json;
+
+    /// Collects what the bridge writes to its client.
+    #[derive(Clone, Default)]
+    struct Output(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Output {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Output {
+        fn messages(&self) -> Vec<Value> {
+            let bytes = self.0.lock().unwrap().clone();
+            let text = String::from_utf8(bytes).unwrap();
+            text.lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+    }
+
+    fn bridge(port: u16) -> (Arc<Bridge>, Output) {
+        let out = Output::default();
+        let bridge = Arc::new(Bridge {
+            agent: http_agent(),
+            url: format!("http://127.0.0.1:{port}/mcp"),
+            session: Mutex::new(None),
+            init_msg: Mutex::new(None),
+            renewing: Mutex::new(()),
+            stdout: Mutex::new(Box::new(out.clone())),
+            turns: Arc::default(),
+        });
+        (bridge, out)
+    }
+
+    fn initialize() -> Value {
+        json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {} })
+    }
+
+    fn call(id: u32, tool: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": tool } })
+    }
+
+    #[test]
+    fn calls_that_lose_the_session_together_share_a_new_one() {
+        let (shared, port) = serve();
+        let (bridge, out) = bridge(port);
+        bridge.dispatch(initialize());
+        for round in 1..=5 {
+            // As if the widget had restarted.
+            shared.sessions.lock().unwrap().clear();
+            for i in 0..8 {
+                bridge.dispatch(call(i, "control_status"));
+            }
+            wait_until("answers", || out.messages().len() == 1 + round * 8);
+            assert_eq!(shared.sessions.lock().unwrap().len(), 1);
+        }
+        assert!(out.messages().iter().all(|m| m.get("result").is_some()));
+    }
+
+    /// A stand-in widget that notes the calls it gets and takes a while over actions.
+    fn slow_widget() -> (u16, Arc<Mutex<Vec<String>>>) {
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let port = server.server_addr().to_ip().unwrap().port();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        std::thread::spawn(move || {
+            for mut req in server.incoming_requests() {
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let msg: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                    let id = &msg["id"];
+                    let note = |what: &str| log.lock().unwrap().push(format!("{what} {id}"));
+                    if msg["method"] == "tools/call" {
+                        note("start");
+                        if mcp::is_action(msg["params"]["name"].as_str().unwrap()) {
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                        note("end");
+                    }
+                    let session =
+                        tiny_http::Header::from_bytes(SESSION_HEADER.as_bytes(), b"s").unwrap();
+                    let body = json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string();
+                    let _ =
+                        req.respond(tiny_http::Response::from_string(body).with_header(session));
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn actions_run_one_at_a_time_in_order() {
+        let (port, log) = slow_widget();
+        let (bridge, out) = bridge(port);
+        bridge.dispatch(initialize());
+        for (id, tool) in ["type_text", "mouse_click", "press_keys", "release_control"]
+            .iter()
+            .enumerate()
+        {
+            bridge.dispatch(call(id as u32 + 1, tool));
+        }
+        // Doesn't wait for the actions.
+        bridge.dispatch(call(9, "renew_control"));
+        wait_until("answers", || out.messages().len() == 6);
+        let mut log = log.lock().unwrap().clone();
+        let renewed = log.iter().position(|l| l == "end 9").unwrap();
+        assert!(renewed < log.iter().position(|l| l == "end 1").unwrap());
+        log.retain(|l| !l.ends_with(" 9"));
+        let expected = [
+            "start 1", "end 1", "start 2", "end 2", "start 3", "end 3", "start 4", "end 4",
+        ];
+        assert_eq!(log, expected);
+    }
+
+    #[test]
+    fn a_cancelled_action_is_not_sent_and_holds_nothing_up() {
+        let (port, log) = slow_widget();
+        let (bridge, out) = bridge(port);
+        bridge.dispatch(initialize());
+        for id in 1..=3 {
+            bridge.dispatch(call(id, "type_text"));
+        }
+        bridge.dispatch(
+            json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": { "requestId": 2 } }),
+        );
+        wait_until("answers", || out.messages().len() == 3);
+        let log = log.lock().unwrap().clone();
+        assert_eq!(log, ["start 1", "end 1", "start 3", "end 3"]);
+    }
+
+    #[test]
+    fn only_json_rpc_answers_are_passed_on() {
+        let id = json!(7);
+        let reply = |status, body: &str| {
+            answer(
+                &id,
+                &Reply {
+                    status,
+                    session: None,
+                    body: body.into(),
+                },
+            )
+        };
+        let ok = json!({ "jsonrpc": "2.0", "id": 7, "result": {} });
+        assert_eq!(reply(200, &ok.to_string()), Some(ok));
+        assert_eq!(reply(202, ""), None);
+        for (status, body, expected) in [
+            (403, "forbidden", "HTTP 403): forbidden"),
+            (500, "", "HTTP 500)"),
+            (200, "<html>\n</html>", "<html> </html>"),
+            (
+                400,
+                r#"{"id":null,"error":{"message":"Missing"}}"#,
+                "): Missing",
+            ),
+        ] {
+            let a = reply(status, body).unwrap();
+            assert_eq!(a["id"], 7);
+            let message = a["error"]["message"].as_str().unwrap();
+            assert!(message.contains(expected), "{message}");
+        }
+    }
 }
