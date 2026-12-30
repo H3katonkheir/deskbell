@@ -35,7 +35,8 @@ const IDLE_REPAINT: Duration = Duration::from_secs(2);
 /// The window position is saved once it has stayed put this long.
 const POS_SAVE_DELAY: Duration = Duration::from_secs(1);
 
-pub fn run(shared: Arc<Shared>, open_settings: bool) -> eframe::Result {
+/// `problems`: what was wrong with the saved settings, shown until dismissed.
+pub fn run(shared: Arc<Shared>, open_settings: bool, problems: Vec<String>) -> eframe::Result {
     let pos = shared.config.lock().unwrap().window_pos;
     #[allow(unused_mut)]
     let mut viewport = egui::ViewportBuilder::default()
@@ -87,7 +88,8 @@ pub fn run(shared: Arc<Shared>, open_settings: bool) -> eframe::Result {
             let auto_update = shared.config.lock().unwrap().auto_update;
             let updates = crate::update::start(cc.egui_ctx.clone(), auto_update);
             let mut app = BellApp::new(shared, positioned, updates);
-            app.show_settings = open_settings;
+            app.show_settings = open_settings || !problems.is_empty();
+            app.config_problems = problems;
             #[cfg(not(windows))]
             {
                 app.restore = pos.map(Pos2::from);
@@ -110,6 +112,7 @@ struct BellApp {
     menu_until: Option<Instant>,
     show_settings: bool,
     draft: Config,
+    config_problems: Vec<String>,
     saved_msg: Option<(String, Instant)>,
     last_pos: Option<Pos2>,
     pos_dirty_since: Option<Instant>,
@@ -145,6 +148,7 @@ impl BellApp {
             menu_until: None,
             show_settings: false,
             draft,
+            config_problems: Vec::new(),
             saved_msg: None,
             last_pos: None,
             pos_dirty_since: None,
@@ -1382,6 +1386,31 @@ impl BellApp {
         ui.weak("Agents ring this bell to ask for your mouse and keyboard.");
     }
 
+    /// Applies and saves the settings as shown in the form.
+    fn save_draft(&mut self) {
+        let new = self.draft.clone();
+        let mut cfg = self.shared.config.lock().unwrap();
+        let pos = cfg.window_pos;
+        *cfg = Config {
+            window_pos: pos,
+            ..new
+        };
+        let msg = match cfg.save() {
+            Ok(()) => {
+                self.config_problems.clear();
+                "Saved".to_string()
+            }
+            Err(e) => format!("Could not save: {e}"),
+        };
+        let settings = cfg.broker_settings();
+        let auto_update = cfg.auto_update;
+        drop(cfg);
+        self.shared.with(|b, now| b.update_settings(settings, now));
+        self.updates
+            .send(crate::update::Request::SetAutomatic(auto_update));
+        self.saved_msg = Some((msg, Instant::now()));
+    }
+
     fn settings_footer(&mut self, ui: &mut egui::Ui) {
         let shared = self.shared.clone();
         ui.horizontal(|ui| {
@@ -1399,24 +1428,7 @@ impl BellApp {
             };
             let save = egui::Button::new(egui::RichText::new("Save").strong()).fill(fill);
             if ui.add_enabled(dirty, save).clicked() {
-                let new = self.draft.clone();
-                let mut cfg = shared.config.lock().unwrap();
-                let pos = cfg.window_pos;
-                *cfg = Config {
-                    window_pos: pos,
-                    ..new
-                };
-                let msg = match cfg.save() {
-                    Ok(()) => "Saved".to_string(),
-                    Err(e) => format!("Could not save: {e}"),
-                };
-                let settings = cfg.broker_settings();
-                let auto_update = cfg.auto_update;
-                drop(cfg);
-                shared.with(|b, now| b.update_settings(settings, now));
-                self.updates
-                    .send(crate::update::Request::SetAutomatic(auto_update));
-                self.saved_msg = Some((msg, Instant::now()));
+                self.save_draft();
             }
             if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
                 self.draft = shared.config.lock().unwrap().clone();
@@ -1442,6 +1454,19 @@ impl BellApp {
             .settings_info
             .take()
             .unwrap_or_else(|| SettingsInfo::load(self.port));
+
+        // ---- problems with the settings file ----------------------------------------
+        if !self.config_problems.is_empty() {
+            card(ui, "Some settings could not be read", |ui| {
+                for problem in &self.config_problems {
+                    ui.label(problem);
+                }
+                ui.weak("Check the settings below, then save them.");
+                if ui.button("Save these settings").clicked() {
+                    self.save_draft();
+                }
+            });
+        }
 
         // ---- install & startup -------------------------------------------------------
         card(ui, "Install & startup", |ui| {
