@@ -19,6 +19,9 @@ for computer-use / GUI automation tasks while you're also working.
   requests are granted without asking (as soon as you've left the mouse alone for 2 s);
   agents still take turns and moving the mouse still takes control back.
   Software-generated clicks can't toggle it, and it's always off when deskbell starts.
+- While you're in a **full-screen app** (a game, a video, a presentation) the bell disappears
+  and requests are declined automatically; the agent is told why. Can be turned off in the
+  settings.
 - When nothing has happened for **30 s** (configurable, can be turned off) the bell fades to a
   plain outline; hovering it or a new request brings it back.
 
@@ -46,6 +49,9 @@ deskbell is a single file: no installer and no admin rights needed.
      xattr -d com.apple.quarantine deskbell-macos-arm64     # macOS only
      ./deskbell-macos-arm64
      ```
+   - **Linux** also needs the library `libxkbcommon-x11`, which most desktops already have. If
+     deskbell says it's missing: `sudo apt install libxkbcommon-x11-0` on Debian and Ubuntu, or
+     the package `libxkbcommon-x11` on Fedora and Arch.
 3. **Click Install.** On first run the bell opens its settings. *Install & startup* → **Install**
    copies deskbell to a fixed place and restarts it from there:
    - Windows: `%LOCALAPPDATA%\Programs\deskbell\deskbell.exe`, with a Start menu shortcut
@@ -69,6 +75,8 @@ compromised download or repository alone can't push code to you.
 **Uninstall:** run `deskbell uninstall` (Windows:
 `%LOCALAPPDATA%\Programs\deskbell\deskbell.exe uninstall`). It removes the installed binary, the
 shortcut and the login entry, and keeps your settings (Settings → *Config file* shows where).
+If something can't be removed it says so and exits with an error. Windows can't delete a program
+that is still running, so there a copy in use is moved to your temporary files folder instead.
 
 ### Build from source
 
@@ -78,7 +86,8 @@ cargo build --release
 ```
 
 Linux build dependencies (Debian/Ubuntu):
-`sudo apt install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev`
+`sudo apt install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-0`
+(the last one is only needed to run it).
 
 Builds running from a cargo `target` folder don't offer to install or update themselves. Every
 CI run also attaches the four binaries as artifacts.
@@ -211,7 +220,8 @@ at the top-left of the main display.
   based on whether the cursor is over the bell or its menu.
 * `GET http://127.0.0.1:47321/status` returns the current state as JSON (handy for debugging).
 * Settings live in the platform config dir (`%APPDATA%\deskbell\...`,
-  `~/Library/Application Support/dev.deskbell.deskbell/`, `~/.config/deskbell/`).
+  `~/Library/Application Support/dev.deskbell.deskbell/`, `~/.config/deskbell/`). If a value
+  in the file isn't valid, only that setting is reset, and the settings window opens to tell you.
 
 ### How the bell knows it's you
 
@@ -242,6 +252,22 @@ menu and its settings, a click right after a new request appears doesn't count (
 what was there before), and nothing is allowed automatically, by auto-fire either, while the bell
 can't read the cursor position. The bell only closes from its menu, not with Alt+F4 or Cmd+Q.
 
+### Full-screen apps
+
+Several times a second the bell checks whether the window you're working in is full screen. If
+so, it hides (its settings window too), declines the requests that are waiting and any new ones,
+and comes back shortly after you leave full screen. An agent that already has control keeps it
+until its lease ends or you take it back.
+
+* **Windows:** the active window covers its whole monitor. Maximized windows don't count.
+* **macOS:** the frontmost window reports that it's full screen. This needs the *Accessibility*
+  permission; without it, only windows that exactly fill the display are recognised.
+* **Linux (X11):** the active window has the full-screen state set by the window manager.
+
+Only the active window counts: with a full-screen video on one monitor while you work on another,
+the bell stays visible. To switch all this off, use Settings → *Behaviour* → *Hide and decline
+requests while I'm in a full-screen app*.
+
 ## Things to be aware of
 
 * **It's a courtesy protocol, not a security boundary.** An agent that has its own input
@@ -265,8 +291,7 @@ can't read the cursor position. The bell only closes from its menu, not with Alt
 * **Screens and scaling.** Agents usually work from screenshots, which may be scaled. Use
   `get_screen_info` to calibrate. Multi-monitor setups with mixed DPI are only lightly tested.
 * **macOS** needs *Accessibility* permission (System Settings → Privacy & Security →
-  Accessibility) for the injected input. The bell may not show over full-screen apps or on other
-  Spaces.
+  Accessibility) for the injected input. The bell may not show on other Spaces.
 * **Linux:** X11 sessions work. On native **Wayland**, apps can't read the global cursor
   position or place always-on-top windows, so the widget forces XWayland; even then cursor
   tracking only works over X11 windows. Treat Wayland as unsupported for now.
@@ -289,9 +314,9 @@ cargo run       # start the widget (debug build has a console window on Windows)
 
 Source layout: `broker.rs` (pure state machine), `state.rs` (shared state + waiting),
 `input.rs` (cursor monitor + enigo actions + key parsing), `hook.rs` (Windows physical-vs-injected
-input detection), `idle.rs` (system idle time), `mcp.rs` (protocol + tools), `http.rs` (Streamable HTTP endpoint),
+input detection), `fullscreen.rs` (full-screen app detection), `idle.rs` (system idle time), `mcp.rs` (protocol + tools), `http.rs` (Streamable HTTP endpoint),
 `bridge.rs` (stdio ↔ HTTP), `ui.rs` (widget + settings), `clients.rs` (MCP client install
-shortcuts), `update.rs` + `manifest.rs` (signed self-update), `icon.rs`, `config.rs`. The Claude
+shortcuts), `startup.rs` (errors that stop it from starting), `update.rs` + `manifest.rs` (signed self-update), `icon.rs`, `config.rs`. The Claude
 Code plugin is `.claude-plugin/` + `skills/deskbell/SKILL.md`; check it with
 `claude plugin validate .`.
 
@@ -299,7 +324,7 @@ Code plugin is `.claude-plugin/` + `skills/deskbell/SKILL.md`; check it with
 
 1. Bump `version` in `Cargo.toml` and `.claude-plugin/plugin.json`, commit, then tag and push:
    `git tag v1.2.3 && git push --tags`. CI builds the four binaries and creates the GitHub
-   release with generated notes.
+   release with generated notes. It stops if the tag doesn't match both versions.
 2. Sign it: `.\scripts\sign-release.ps1 v1.2.3`. This takes the binaries from the tag's CI run,
    checks that the run built the commit your local tag points to and that the release's files
    are byte-for-byte the same, then signs an `update-<platform>.json` for each and uploads them

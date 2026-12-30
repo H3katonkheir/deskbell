@@ -50,7 +50,8 @@ pub fn close(ctx: &egui::Context) {
     ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
 }
 
-pub fn run(shared: Arc<Shared>, open_settings: bool) -> eframe::Result {
+/// `problems`: what was wrong with the saved settings, shown until dismissed.
+pub fn run(shared: Arc<Shared>, open_settings: bool, problems: Vec<String>) -> eframe::Result {
     let pos = shared.config.lock().unwrap().window_pos;
     #[allow(unused_mut)]
     let mut viewport = egui::ViewportBuilder::default()
@@ -107,10 +108,12 @@ pub fn run(shared: Arc<Shared>, open_settings: bool) -> eframe::Result {
             let positioned = pos.is_some();
             // Started after the window exists so DPI awareness is already set (Windows).
             crate::input::spawn_monitor(shared.clone());
+            crate::fullscreen::spawn_monitor(shared.clone());
             let auto_update = shared.config.lock().unwrap().auto_update;
             let updates = crate::update::start(cc.egui_ctx.clone(), auto_update);
             let mut app = BellApp::new(shared, positioned, updates);
-            app.show_settings = open_settings;
+            app.show_settings = open_settings || !problems.is_empty();
+            app.config_problems = problems;
             #[cfg(not(windows))]
             {
                 app.restore = pos.map(Pos2::from);
@@ -128,9 +131,12 @@ struct BellApp {
     #[cfg(not(windows))]
     restore: Option<Pos2>,
     passthrough: Option<bool>,
+    /// The window is hidden because the user is in a full-screen app.
+    hidden: bool,
     menu_until: Option<Instant>,
     show_settings: bool,
     draft: Config,
+    config_problems: Vec<String>,
     saved_msg: Option<(String, Instant)>,
     last_pos: Option<Pos2>,
     pos_dirty_since: Option<Instant>,
@@ -169,9 +175,11 @@ impl BellApp {
             #[cfg(not(windows))]
             restore: None,
             passthrough: None,
+            hidden: false,
             menu_until: None,
             show_settings: false,
             draft,
+            config_problems: Vec::new(),
             saved_msg: None,
             last_pos: None,
             pos_dirty_since: None,
@@ -317,7 +325,49 @@ impl eframe::App for BellApp {
         [0.0, 0.0, 0.0, 0.0]
     }
 
+    /// Also runs while the window is hidden, unlike `ui`.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && !CLOSING.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.rejected = Some((Instant::now(), "Close me from the menu"));
+        }
+        let hide = self.shared.with(|b, _| b.fullscreen());
+        if hide == self.hidden {
+            return;
+        }
+        if ctx.cumulative_frame_nr() == 0 {
+            // eframe shows the window after its first frame, so hiding it has to wait.
+            ctx.request_repaint();
+            return;
+        }
+        self.hidden = hide;
+        #[cfg(windows)]
+        crate::winframe::set_visible(frame, !hide);
+        #[cfg(not(windows))]
+        {
+            #[cfg(not(target_os = "macos"))]
+            crate::fullscreen::keep_unfocused(frame);
+            #[cfg(target_os = "macos")]
+            let _ = frame;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(!hide));
+        }
+        if !hide {
+            self.menu_until = None;
+            // X11 window managers may place the window anew.
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                self.restore = self.restore.or(self.last_pos);
+            }
+        }
+        ctx.request_repaint();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // The last pass before the window disappears. Leaving out the settings
+        // window closes it; it comes back, edits included, with the bell.
+        if self.hidden {
+            return;
+        }
         let ctx = ui.ctx().clone();
         let now = Instant::now();
         let typing_counts = self.shared.hardware_detection()
@@ -351,11 +401,6 @@ impl eframe::App for BellApp {
             }
         });
         let ringing = view.agent.is_some() && !view.holding;
-
-        if ctx.input(|i| i.viewport().close_requested()) && !CLOSING.load(Ordering::SeqCst) {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.rejected = Some((now, "Close me from the menu"));
-        }
 
         // ---- placement & persistence -------------------------------------------------
         let vp = ctx.input(|i| i.viewport().clone());
@@ -1504,6 +1549,31 @@ impl BellApp {
         ui.weak("Agents ring this bell to ask for your mouse and keyboard.");
     }
 
+    /// Applies and saves the settings as shown in the form.
+    fn save_draft(&mut self) {
+        let new = self.draft.clone();
+        let mut cfg = self.shared.config.lock().unwrap();
+        let pos = cfg.window_pos;
+        *cfg = Config {
+            window_pos: pos,
+            ..new
+        };
+        let msg = match cfg.save() {
+            Ok(()) => {
+                self.config_problems.clear();
+                "Saved".to_string()
+            }
+            Err(e) => format!("Could not save: {e}"),
+        };
+        let settings = cfg.broker_settings();
+        let auto_update = cfg.auto_update;
+        drop(cfg);
+        self.shared.with(|b, now| b.update_settings(settings, now));
+        self.updates
+            .send(crate::update::Request::SetAutomatic(auto_update));
+        self.saved_msg = Some((msg, Instant::now()));
+    }
+
     fn settings_footer(&mut self, ui: &mut egui::Ui) {
         let shared = self.shared.clone();
         ui.horizontal(|ui| {
@@ -1521,24 +1591,7 @@ impl BellApp {
             };
             let save = egui::Button::new(egui::RichText::new("Save").strong()).fill(fill);
             if ui.add_enabled(dirty, save).clicked() {
-                let new = self.draft.clone();
-                let mut cfg = shared.config.lock().unwrap();
-                let pos = cfg.window_pos;
-                *cfg = Config {
-                    window_pos: pos,
-                    ..new
-                };
-                let msg = match cfg.save() {
-                    Ok(()) => "Saved".to_string(),
-                    Err(e) => format!("Could not save: {e}"),
-                };
-                let settings = cfg.broker_settings();
-                let auto_update = cfg.auto_update;
-                drop(cfg);
-                shared.with(|b, now| b.update_settings(settings, now));
-                self.updates
-                    .send(crate::update::Request::SetAutomatic(auto_update));
-                self.saved_msg = Some((msg, Instant::now()));
+                self.save_draft();
             }
             if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
                 self.draft = shared.config.lock().unwrap().clone();
@@ -1564,6 +1617,19 @@ impl BellApp {
             .settings_info
             .take()
             .unwrap_or_else(|| SettingsInfo::load(self.port));
+
+        // ---- problems with the settings file ----------------------------------------
+        if !self.config_problems.is_empty() {
+            card(ui, "Some settings could not be read", |ui| {
+                for problem in &self.config_problems {
+                    ui.label(problem);
+                }
+                ui.weak("Check the settings below, then save them.");
+                if ui.button("Save these settings").clicked() {
+                    self.save_draft();
+                }
+            });
+        }
 
         // ---- install & startup -------------------------------------------------------
         card(ui, "Install & startup", |ui| {
@@ -1728,6 +1794,15 @@ impl BellApp {
             })
             .response
             .on_hover_text("The full bell comes back when you hover it or an agent rings.");
+            switch_row(
+                ui,
+                &mut d.hide_in_fullscreen,
+                "Hide and decline requests while I'm in a full-screen app",
+            )
+            .on_hover_text(
+                "Agents are told why. One that already has control keeps it until it's done \
+                     or you move the mouse.",
+            );
             ui.add_space(4.0);
             egui::Grid::new("behaviour-grid")
                 .num_columns(2)

@@ -19,6 +19,9 @@
 //! * If the user moves the cursor more than `move_threshold` pixels while an
 //!   agent holds the lease, the lease is revoked. The next time that agent
 //!   requests the mouse it goes to the *front* of the queue.
+//! * While the user is in a full-screen app (`set_fullscreen`) the bell is
+//!   hidden, so nobody could answer: waiting and new requests are declined.
+//!   A lease that was already granted runs on.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -94,6 +97,8 @@ pub enum Ended {
     RevokedByMovement,
     RevokedByUser,
     Denied,
+    /// Declined automatically: the user is in a full-screen app.
+    FullScreen,
     Stale,
 }
 
@@ -137,6 +142,8 @@ pub struct Broker {
     grace_until: Option<Instant>,
     /// Net hardware displacement since the last reset (hardware detection mode).
     user_disp: (i64, i64),
+    /// The user is in a full-screen app.
+    fullscreen: bool,
     version: u64,
 }
 
@@ -165,6 +172,7 @@ impl Broker {
             suppress_until: None,
             grace_until: None,
             user_disp: (0, 0),
+            fullscreen: false,
             version: 0,
         }
     }
@@ -185,6 +193,10 @@ impl Broker {
     }
     pub fn cursor(&self) -> Option<(i32, i32)> {
         self.cursor
+    }
+    /// The user is in a full-screen app: the bell is hidden and declines requests.
+    pub fn fullscreen(&self) -> bool {
+        self.fullscreen
     }
     /// The request the bell is currently ringing for.
     pub fn ringing(&self) -> Option<&Request> {
@@ -256,6 +268,10 @@ impl Broker {
     /// Ask for the mouse (idempotent: re-requesting keeps your place).
     pub fn request(&mut self, session: &str, agent: &str, task: &str, now: Instant) -> Status {
         if self.holder.as_ref().is_some_and(|l| l.session == session) {
+            return self.status(session, now);
+        }
+        if self.fullscreen {
+            self.ended.insert(session.to_string(), Ended::FullScreen);
             return self.status(session, now);
         }
         let id = self.next_id;
@@ -382,6 +398,22 @@ impl Broker {
             self.touch();
             self.tick(now);
         }
+    }
+
+    /// The user entered or left a full-screen app. Entering declines everyone
+    /// who is waiting.
+    pub fn set_fullscreen(&mut self, on: bool, now: Instant) {
+        if self.fullscreen == on {
+            return;
+        }
+        self.fullscreen = on;
+        if on {
+            for r in self.queue.drain(..) {
+                self.ended.insert(r.session, Ended::FullScreen);
+            }
+        }
+        self.touch();
+        self.tick(now);
     }
 
     /// Record the cursor position without judging who moved it
@@ -990,6 +1022,62 @@ mod tests {
         assert!(matches!(b.status("a", t + s(31)), Status::Queued { .. }));
         b.tick(t + s(55));
         assert!(matches!(b.status("a", t + s(55)), Status::Holding { .. }));
+    }
+
+    #[test]
+    fn full_screen_declines_waiting_and_new_requests() {
+        let (mut b, t) = broker();
+        let declined = Status::Idle {
+            last: Some(Ended::FullScreen),
+        };
+        b.request("a", "A", "x", t);
+        b.request("b", "B", "y", t);
+        b.set_fullscreen(true, t + s(1));
+        assert_eq!(b.status("a", t + s(1)), declined);
+        assert_eq!(b.status("b", t + s(1)), declined);
+        assert!(b.ringing().is_none());
+        // Neither idling nor auto-fire gets an agent in.
+        b.settings.auto_fire = true;
+        assert_eq!(b.request("c", "C", "z", t + s(2)), declined);
+        b.tick(t + s(100));
+        assert!(b.holder().is_none());
+        // Back to normal afterwards, without reviving the declined requests.
+        b.settings.auto_fire = false;
+        b.set_fullscreen(false, t + s(101));
+        assert!(b.ringing().is_none());
+        assert!(matches!(
+            b.request("a", "A", "x", t + s(102)),
+            Status::Queued { position: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn full_screen_leaves_a_granted_lease_alone() {
+        let (mut b, t) = broker();
+        b.request("a", "A", "x", t);
+        b.request("b", "B", "y", t);
+        b.user_allow(t);
+        b.set_fullscreen(true, t + s(5));
+        assert!(matches!(
+            b.request("a", "A", "x", t + s(6)),
+            Status::Holding { .. }
+        ));
+        assert!(b.renew("a", t + s(7)).is_ok());
+        b.release("a", t + s(8));
+        assert!(b.holder().is_none(), "b was declined, not next in line");
+        // An agent that lost control keeps its place at the front for later.
+        b.set_fullscreen(false, t + s(9));
+        b.request("a", "A", "x", t + s(9));
+        b.user_allow(t + s(9));
+        b.on_cursor((500, 500), t + s(20));
+        b.set_fullscreen(true, t + s(21));
+        b.request("a", "A", "x", t + s(22));
+        b.set_fullscreen(false, t + s(30));
+        b.request("b", "B", "y", t + s(31));
+        assert!(matches!(
+            b.request("a", "A", "x", t + s(32)),
+            Status::Queued { position: 1, .. }
+        ));
     }
 
     #[test]

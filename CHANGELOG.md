@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- The bell hides while you're in a full-screen app, and requests are declined
+  automatically instead of ringing (or being auto-allowed) unseen. The agent is
+  told why. On by default; Settings → Behaviour turns it off.
+- Dependencies updated for published security advisories (tiny_http, serde_json,
+  curve25519-dalek).
+- One invalid value in the settings file no longer resets every setting. The
+  others are kept, automatic allowing stays off if its value can't be read, and
+  the settings window opens to say what was wrong. Settings are now saved in
+  one step, so a crash can't leave half a file.
+- If deskbell can't start, for example because its port is taken, it says so in
+  a message instead of closing silently.
+- Linux: a missing `libxkbcommon-x11` is explained instead of crashing.
+- If an install fails at the last step, the previous copy is put back.
+- `deskbell uninstall` also removes leftover update files on macOS and Linux,
+  works from the installed copy on Windows, and exits with an error if
+  something could not be removed.
 - Every request gets its own auto-allow countdown, which also restarts when an
   agent changes its name or task.
 - Typing delays auto-allow on every platform, and nothing is allowed

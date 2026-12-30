@@ -31,13 +31,19 @@ strip = true
 # Used only to force the X11 backend (global cursor tracking doesn't work on native Wayland).
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30.13", default-features = false, features = ["x11"] }
+# Already pulled in by winit; used to check for a missing library before winit panics.
+xkbcommon-dl = { version = "0.4.2", features = ["x11"] }
 
-# Monitor list for restoring the window position, idle time; already pulled in by enigo.
+# Monitor list for restoring the window position, idle time, full-screen detection; already pulled in by enigo.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+raw-window-handle = "0.6.2"
 x11rb = { version = "0.13.2", features = ["randr", "screensaver"] }
 
-# Used only to leave out the default app menu, whose Cmd+Q would close the bell.
+# Full-screen detection; already pulled in by enigo.
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.1"
+core-graphics = "0.25.0"
+# Used only to leave out the default app menu, whose Cmd+Q would close the bell.
 winit = { version = "0.30.13", default-features = false }
 
 # Low-level mouse hook: tells hardware input apart from software-injected input.
