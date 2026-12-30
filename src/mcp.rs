@@ -202,6 +202,10 @@ fn describe(status: &Status) -> String {
             Some(Ended::Denied) => "DENIED: the user declined your request. Do not use the mouse or keyboard; \
                 continue without them or ask the user what they prefer."
                 .into(),
+            Some(Ended::FullScreen) => "DENIED: declined automatically because the user is in a full-screen app; \
+                they did not see your request. Do not use the mouse or keyboard, and don't keep asking in a loop. \
+                Continue without them, or ask the user to tell you when they have left full screen."
+                .into(),
             Some(Ended::Stale) => "NOT HOLDING: your queued request timed out because you stopped polling. \
                 Call request_control again."
                 .into(),
@@ -406,7 +410,7 @@ fn tool_list() -> Value {
                 name and task in a speech bubble; the user approves by clicking the bell, or approval happens \
                 automatically if they leave the computer alone for a while. Blocks up to `wait_seconds` and \
                 returns GRANTED, WAITING (call again to keep waiting; poll at least every 2 minutes or you lose \
-                your place) or DENIED.",
+                your place) or DENIED (by the user, or automatically while they are in a full-screen app).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -12,6 +12,9 @@
 - After the bell restarts, calls that reconnect together share one session, so
   an agent no longer loses control it was just given.
 - `deskbell mcp` turns replies that aren't valid MCP answers into proper errors.
+- The bell hides while you're in a full-screen app, and requests are declined
+  automatically instead of ringing (or being auto-allowed) unseen. The agent is
+  told why. On by default; Settings → Behaviour turns it off.
 
 ## v1.0.1 (2026-11-24)
 
