@@ -5,7 +5,7 @@ use crate::state::Shared;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub type Point = (i32, i32);
 
@@ -32,6 +32,8 @@ pub fn spawn_monitor(shared: Arc<Shared>) {
                 .store(hooked, std::sync::atomic::Ordering::Relaxed);
             let mut last_pos: Option<(i32, i32)> = None;
             let mut was_near = false;
+            let mut idle_clock = crate::idle::Clock::new();
+            let mut last_sample = Instant::now();
             let mut e = None;
             loop {
                 if e.is_none() {
@@ -54,15 +56,9 @@ pub fn spawn_monitor(shared: Arc<Shared>) {
                 };
                 // Always drain the hook so stale input doesn't pile up.
                 let activity = crate::hook::take();
+                let since_sample = last_sample.elapsed();
+                last_sample = Instant::now();
                 if let Some(p) = pos {
-                    // When idle the bell doesn't redraw by itself, so it relies on
-                    // this to notice the cursor reaching it (to stop being
-                    // click-through) and leaving it again.
-                    let near = shared.cursor_near_window(p);
-                    if near != was_near || (near && last_pos != Some(p)) {
-                        shared.repaint();
-                    }
-                    was_near = near;
                     if shared.hardware_detection() {
                         let mut delta = (activity.hw_dx, activity.hw_dy);
                         // The cursor moved but no input event explains it
@@ -80,13 +76,40 @@ pub fn spawn_monitor(shared: Arc<Shared>) {
                         shared.with(|b, now| {
                             b.observe_cursor(p);
                             b.on_user_input(delta, activity.hw_buttons > 0 || typed, now);
+                            b.set_observable(true, now);
+                            // Typing always delays automatic grants, even
+                            // where it doesn't take control back.
+                            if activity.hw_keys > 0 {
+                                b.on_presence(now);
+                            }
                         });
                     } else {
-                        shared.with(|b, now| b.on_cursor(p, now));
+                        // Typing isn't seen here, only the system's idle time.
+                        // Input that came with cursor movement is left to
+                        // `on_cursor`, which tolerates jitter.
+                        let idle = idle_clock.idle();
+                        let other_input =
+                            last_pos == Some(p) && idle.is_some_and(|d| d < since_sample);
+                        shared.with(|b, now| {
+                            b.on_cursor(p, now);
+                            b.set_observable(idle.is_some(), now);
+                            if other_input {
+                                b.on_other_input(now);
+                            }
+                        });
                     }
+                    // When idle the bell doesn't redraw by itself, so it relies on
+                    // this to notice the cursor reaching it (to stop being
+                    // click-through) and leaving it again.
+                    // After the broker has the new position, which the bell reads.
+                    let near = shared.cursor_near_window(p);
+                    if near != was_near || (near && last_pos != Some(p)) {
+                        shared.repaint();
+                    }
+                    was_near = near;
                     last_pos = Some(p);
                 } else {
-                    shared.with(|_, _| {});
+                    shared.with(|b, now| b.set_observable(false, now));
                 }
                 thread::sleep(POLL_INTERVAL);
             }

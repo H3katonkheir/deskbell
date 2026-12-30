@@ -8,10 +8,11 @@ use crate::broker::GrantReason;
 use crate::config::{Config, Theme};
 use crate::state::Shared;
 use eframe::egui::{
-    self, Align2, Color32, FontId, Id, Painter, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2,
-    ViewportCommand, pos2, text::LayoutJob, text::TextFormat, vec2,
+    self, Align2, Color32, FontId, Galley, Id, Painter, Pos2, Rect, Sense, Shape, Stroke,
+    StrokeKind, Vec2, ViewportCommand, pos2, text::LayoutJob, text::TextFormat, vec2,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const WIN: Vec2 = vec2(316.0, 214.0);
@@ -34,6 +35,20 @@ const AUTO_FIRE: usize = 3;
 const IDLE_REPAINT: Duration = Duration::from_secs(2);
 /// The window position is saved once it has stayed put this long.
 const POS_SAVE_DELAY: Duration = Duration::from_secs(1);
+
+/// How long after one of Deskbell's own actions a click on its windows can
+/// still be the result of that action.
+const OWN_CLICK_GRACE: Duration = Duration::from_millis(300);
+
+/// Set once Deskbell itself wants to close; see [`close`].
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// Closes the bell. Any other request to close the window is refused, since it
+/// may be an agent pressing Alt+F4 while the bell has the focus.
+pub fn close(ctx: &egui::Context) {
+    CLOSING.store(true, Ordering::SeqCst);
+    ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
+}
 
 pub fn run(shared: Arc<Shared>, open_settings: bool) -> eframe::Result {
     let pos = shared.config.lock().unwrap().window_pos;
@@ -68,6 +83,15 @@ pub fn run(shared: Arc<Shared>, open_settings: bool) -> eframe::Result {
         options.event_loop_builder = Some(Box::new(|b| {
             use winit::platform::x11::EventLoopBuilderExtX11;
             b.with_x11();
+        }));
+    }
+    // The default app menu has Cmd+Q, which would end the app without asking
+    // us first (see `close`), and Cmd+H.
+    #[cfg(target_os = "macos")]
+    {
+        options.event_loop_builder = Some(Box::new(|b| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            b.with_default_menu(false);
         }));
     }
 
@@ -110,8 +134,15 @@ struct BellApp {
     saved_msg: Option<(String, Instant)>,
     last_pos: Option<Pos2>,
     pos_dirty_since: Option<Instant>,
-    /// When a software-generated click on the widget was last ignored.
-    rejected_at: Option<Instant>,
+    /// When something done to the widget was last ignored, and what to say about it.
+    rejected: Option<(Instant, &'static str)>,
+    /// The request the user saw when the bell was last drawn.
+    shown_request: Option<u64>,
+    /// When the bell was last drawn.
+    last_frame: Instant,
+    /// The physical button event behind the last accepted click: each event is
+    /// good for one click only (Windows).
+    used_button_event: Option<u32>,
     /// Last time the bell was hovered or had something to show.
     last_active: Instant,
     settings_icon: Arc<egui::IconData>,
@@ -144,7 +175,10 @@ impl BellApp {
             saved_msg: None,
             last_pos: None,
             pos_dirty_since: None,
-            rejected_at: None,
+            rejected: None,
+            shown_request: None,
+            last_frame: Instant::now(),
+            used_button_event: None,
             last_active: Instant::now(),
             settings_icon: Arc::new(crate::icon::icon_data(64)),
             settings_icon_set: false,
@@ -225,6 +259,16 @@ fn on_a_monitor(p: Pos2) -> bool {
     })
 }
 
+/// `r` (points) in cursor coordinates: min x, min y, max x, max y.
+fn screen_px(r: Rect, ppp: f32) -> [i32; 4] {
+    [
+        (r.min.x * ppp).floor() as i32,
+        (r.min.y * ppp).floor() as i32,
+        (r.max.x * ppp).ceil() as i32,
+        (r.max.y * ppp).ceil() as i32,
+    ]
+}
+
 fn bell_rect() -> Rect {
     Rect::from_center_size(BELL_C, Vec2::splat(DISC_R * 2.0 + 6.0))
 }
@@ -250,6 +294,10 @@ fn menu_rect() -> Rect {
 }
 
 struct View {
+    /// The request the bell is ringing for.
+    request: Option<u64>,
+    /// A click received now may come from one of Deskbell's own actions.
+    own_input: bool,
     agent: Option<String>,
     task: String,
     holding: bool,
@@ -274,6 +322,12 @@ impl eframe::App for BellApp {
         let now = Instant::now();
         let typing_counts = self.shared.hardware_detection()
             && self.shared.config.lock().unwrap().keyboard_takes_back;
+        // Input that arrived since the last frame could be up to that old.
+        let input_since = self.last_frame.min(now);
+        let input_since = input_since
+            .checked_sub(OWN_CLICK_GRACE)
+            .unwrap_or(input_since);
+        self.last_frame = now;
         let view = self.shared.with(|b, now| {
             let (agent, task, holding, reason) = match (b.holder(), b.ringing()) {
                 (Some(l), _) => (Some(l.agent.clone()), l.task.clone(), true, Some(l.reason)),
@@ -281,6 +335,8 @@ impl eframe::App for BellApp {
                 _ => (None, String::new(), false, None),
             };
             View {
+                request: b.ringing().map(|r| r.id),
+                own_input: b.own_action_since(input_since),
                 agent,
                 task,
                 holding,
@@ -295,6 +351,11 @@ impl eframe::App for BellApp {
             }
         });
         let ringing = view.agent.is_some() && !view.holding;
+
+        if ctx.input(|i| i.viewport().close_requested()) && !CLOSING.load(Ordering::SeqCst) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.rejected = Some((now, "Close me from the menu"));
+        }
 
         // ---- placement & persistence -------------------------------------------------
         let vp = ctx.input(|i| i.viewport().clone());
@@ -351,13 +412,7 @@ impl eframe::App for BellApp {
             vp.native_pixels_per_point.unwrap_or(1.0)
         };
         if let Some(inner) = vp.inner_rect {
-            let r = [
-                (inner.min.x * ppp).floor() as i32,
-                (inner.min.y * ppp).floor() as i32,
-                (inner.max.x * ppp).ceil() as i32,
-                (inner.max.y * ppp).ceil() as i32,
-            ];
-            *self.shared.window_rect.lock().unwrap() = Some(r);
+            *self.shared.window_rect.lock().unwrap() = Some(screen_px(inner, ppp));
         }
         let local_cursor: Option<Pos2> = match (view.cursor, vp.inner_rect) {
             (Some((x, y)), Some(inner)) => {
@@ -383,20 +438,51 @@ impl eframe::App for BellApp {
         }
 
         // ---- interaction ------------------------------------------------------------
-        // In hardware mode, clicks generated by software (e.g. an agent trying
-        // to approve itself or close the bell) are ignored.
+        // Clicks made with Deskbell's own tools are ignored, and in hardware
+        // mode all clicks that no physical button event explains: an agent
+        // must not approve itself or close the bell.
         let hardware = self.shared.hardware_detection();
-        let synthetic = || hardware && crate::hook::last_button_was_injected();
+        let used = self.used_button_event;
+        let button_event = if hardware {
+            crate::hook::last_physical_button()
+        } else {
+            None
+        };
+        let synthetic = |area: Rect| {
+            view.own_input
+                || hardware
+                    && !vp.inner_rect.is_some_and(|inner| {
+                        let on_screen = screen_px(area.translate(inner.min.to_vec2()), ppp);
+                        button_event
+                            .is_some_and(|e| Some(e.seq) != used && e.explains_click_in(on_screen))
+                    })
+        };
+        const SYNTHETIC: &str = "Ignored a synthetic click";
         // Not keyboard-focusable: an agent must not be able to Tab to the bell
         // (or a menu icon) and "click" it with an injected key press.
         let bell = ui.interact(bell_rect(), Id::unique("bell"), Sense::CLICK);
         if bell.clicked() || bell.secondary_clicked() {
-            if synthetic() {
-                self.rejected_at = Some(now);
-            } else if bell.clicked() {
-                self.shared.with(|b, now| b.user_allow(now));
+            if synthetic(bell_rect()) {
+                self.rejected = Some((now, SYNTHETIC));
             } else {
-                self.shared.with(|b, now| b.user_deny(now));
+                self.used_button_event = button_event.map(|e| e.seq);
+                let (allow, shown) = (bell.clicked(), self.shown_request);
+                let answered = self.shared.with(|b, now| {
+                    if b.ringing().is_none() {
+                        return true; // nothing to answer
+                    }
+                    if !shown.is_some_and(|id| b.can_answer(id, now)) {
+                        return false;
+                    }
+                    if allow {
+                        b.user_allow(now)
+                    } else {
+                        b.user_deny(now)
+                    }
+                });
+                if !answered {
+                    self.rejected = Some((now, "New request: click again"));
+                }
             }
         }
         let mut icon_hover = [false; MENU_ITEMS];
@@ -411,16 +497,19 @@ impl eframe::App for BellApp {
                 let pressed = resp.hovered() && ctx.input(|i| i.pointer.primary_pressed());
                 // Software clicks are ignored, so agents can't e.g. turn on
                 // auto-fire (approve themselves) or close the bell.
-                if (resp.clicked() || pressed) && synthetic() {
-                    self.rejected_at = Some(now);
+                if (resp.clicked() || pressed) && synthetic(icon_rect(i)) {
+                    self.rejected = Some((now, SYNTHETIC));
                     continue;
+                }
+                if resp.clicked() {
+                    self.used_button_event = button_event.map(|e| e.seq);
                 }
                 match i {
                     CLOSE if resp.clicked() => {
                         if let Some(p) = self.last_pos {
                             self.save_config(|c| c.window_pos = Some([p.x, p.y]));
                         }
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                        close(&ctx);
                     }
                     SETTINGS if resp.clicked() => {
                         self.draft = self.shared.config.lock().unwrap().clone();
@@ -444,8 +533,9 @@ impl eframe::App for BellApp {
         };
         let cursor_error = self.shared.cursor_error.lock().unwrap().is_some();
         let rejected = self
-            .rejected_at
-            .is_some_and(|t| now - t < Duration::from_secs(4));
+            .rejected
+            .filter(|(t, _)| now - *t < Duration::from_secs(4))
+            .map(|(_, why)| why);
 
         // After a quiet spell the bell fades to a plain outline. `full` is 1.0
         // for the normal look and 0.0 for the outline.
@@ -453,7 +543,7 @@ impl eframe::App for BellApp {
             || view.holding
             || badge > 0
             || cursor_error
-            || rejected
+            || rejected.is_some()
             || menu_open
             || over_bell
             || self.show_settings;
@@ -551,7 +641,7 @@ impl eframe::App for BellApp {
                 paint_flame(&p, c, 14.0, outline_color(a), outline_shadow(a));
             }
         }
-        if rejected {
+        if let Some(why) = rejected {
             let r = Rect::from_center_size(
                 pos2(BELL_C.x - DISC_R - 84.0, BELL_C.y + 26.0),
                 vec2(150.0, 16.0),
@@ -560,7 +650,7 @@ impl eframe::App for BellApp {
             p.text(
                 r.center(),
                 Align2::CENTER_CENTER,
-                "Ignored a synthetic click",
+                why,
                 FontId::proportional(11.0),
                 Color32::WHITE,
             );
@@ -573,8 +663,10 @@ impl eframe::App for BellApp {
             paint_menu(&p, icon_hover, menu_anim, view.auto_fire, update_ready);
         }
 
+        self.shown_request = view.request;
+
         if self.show_settings {
-            self.settings_viewport(&ctx);
+            self.settings_viewport(&ctx, view.own_input);
             #[cfg(windows)]
             if !self.settings_icon_set {
                 self.settings_icon_set = crate::icon::set_window_icons(SETTINGS_TITLE);
@@ -586,7 +678,8 @@ impl eframe::App for BellApp {
         }
 
         let fading = (full > 0.0 && full < 1.0) || (menu_anim > 0.0 && menu_anim < 1.0);
-        let fast = ringing || menu_open || view.holding || bell.hovered() || rejected || fading;
+        let fast =
+            ringing || menu_open || view.holding || bell.hovered() || rejected.is_some() || fading;
         ctx.request_repaint_after(if fast {
             Duration::from_millis(33)
         } else if self.show_settings {
@@ -960,50 +1053,41 @@ impl BubblePalette {
     }
 }
 
-fn paint_bubble(p: &Painter, view: &View, dark: bool) {
-    let Some(agent) = &view.agent else { return };
-    let pal = BubblePalette::new(dark);
+/// Width of the text in the speech bubble.
+const BUBBLE_TEXT_W: f32 = 206.0;
+const BUBBLE_PAD: Vec2 = vec2(12.0, 10.0);
+/// Bottom edge of the speech bubble; it grows upwards from here.
+const BUBBLE_BOTTOM: f32 = BELL_C.y + 10.0;
+/// Between the task and what follows it.
+const BUBBLE_GAP: f32 = 6.0;
+/// Space left at the top of the window.
+const BUBBLE_TOP: f32 = 2.0;
+
+/// The bubble's text blocks and where they go. The agent chooses its name and
+/// task, so those are shortened to fit: what the user's click does, and when
+/// the bell allows the request by itself, must always be visible.
+fn bubble_text(
+    p: &Painter,
+    view: &View,
+    agent: &str,
+    pal: &BubblePalette,
+) -> Vec<(Vec2, Arc<Galley>)> {
     let fmt = |size: f32, color: Color32| TextFormat {
         font_id: FontId::proportional(size),
         color,
         ..Default::default()
     };
-    let mut job = LayoutJob::default();
-    job.wrap.max_width = 206.0;
-    let line = |job: &mut LayoutJob, text: &str, size: f32, color: Color32| {
-        if !job.text.is_empty() {
-            job.append("\n", 0.0, fmt(size, color));
-        }
-        job.append(text, 0.0, fmt(size, color));
+    // `text` cut off with an ellipsis after `rows` lines.
+    let clipped = |text: &str, format: TextFormat, rows: usize| {
+        let mut job = LayoutJob::single_section(text.to_owned(), format);
+        job.wrap.max_width = BUBBLE_TEXT_W;
+        job.wrap.max_rows = rows;
+        job.wrap.break_anywhere = rows == 1;
+        p.layout_job(job)
     };
-    // A small vertical gap between blocks.
-    let gap = |job: &mut LayoutJob| job.append("\n", 0.0, fmt(5.0, Color32::TRANSPARENT));
-
-    // Who, and what they're doing.
-    job.append(agent, 0.0, fmt(14.5, pal.accent));
-    job.append(
-        if view.holding {
-            "  has control"
-        } else {
-            "  is asking for control"
-        },
-        0.0,
-        fmt(12.0, pal.muted),
-    );
-    let task: String = if view.task.chars().count() > 140 {
-        view.task.chars().take(139).collect::<String>() + "…"
-    } else {
-        view.task.clone()
-    };
-    line(&mut job, &task, 13.5, pal.text);
-    gap(&mut job);
 
     // What happens next.
-    let take_back = if view.typing_counts {
-        "Move the mouse or type to take it back"
-    } else {
-        "Move the mouse to take it back"
-    };
+    let mut lines: Vec<(String, f32, Color32)> = Vec::new();
     if view.holding {
         let left = view.remaining.map(|d| d.as_secs()).unwrap_or(0);
         let how = match view.reason {
@@ -1011,39 +1095,84 @@ fn paint_bubble(p: &Painter, view: &View, dark: bool) {
             Some(GrantReason::AutoFire) => " · auto-fire",
             _ => "",
         };
-        line(&mut job, &format!("{left}s left{how}"), 12.0, pal.good);
-        line(&mut job, take_back, 11.5, pal.muted);
+        lines.push((format!("{left}s left{how}"), 12.0, pal.good));
+        let take_back = if view.typing_counts {
+            "Move the mouse or type to take it back"
+        } else {
+            "Move the mouse to take it back"
+        };
+        lines.push((take_back.into(), 11.5, pal.muted));
     } else {
-        line(
-            &mut job,
-            "Click to allow · right-click to deny",
-            11.5,
-            pal.muted,
-        );
+        let click = "Click to allow · right-click to deny";
+        lines.push((click.into(), 11.5, pal.muted));
         if let Some(d) = view.auto_in {
             let text = if view.auto_fire {
                 format!("Auto-fire: starts in {}s once you're idle", d.as_secs() + 1)
             } else {
                 format!("Auto-allows in {}s if you stay idle", d.as_secs())
             };
-            line(&mut job, &text, 11.5, pal.warn);
+            lines.push((text, 11.5, pal.warn));
         }
         if view.waiting > 1 {
-            line(
-                &mut job,
-                &format!("+{} more waiting", view.waiting - 1),
-                11.5,
-                pal.muted,
-            );
+            let more = format!("+{} more waiting", view.waiting - 1);
+            lines.push((more, 11.5, pal.muted));
         }
     }
+    let mut footer = LayoutJob::default();
+    footer.wrap.max_width = BUBBLE_TEXT_W;
+    for (i, (text, size, color)) in lines.iter().enumerate() {
+        if i > 0 {
+            footer.append("\n", 0.0, fmt(*size, *color));
+        }
+        footer.append(text, 0.0, fmt(*size, *color));
+    }
+    let footer = p.layout_job(footer);
 
-    let galley = p.layout_job(job);
-    let pad = vec2(12.0, 10.0);
-    let size = galley.size() + pad * 2.0;
+    // Who: on one line if it fits, otherwise the name gets a line of its own.
+    let asks = if view.holding {
+        "has control"
+    } else {
+        "is asking for control"
+    };
+    let name = clipped(agent, fmt(14.5, pal.accent), 1);
+    let asks = clipped(asks, fmt(12.0, pal.muted), 1);
+    let space = 6.0;
+    let (asks_at, header_h) = if name.size().x + space + asks.size().x <= BUBBLE_TEXT_W {
+        let drop = name.size().y - asks.size().y;
+        (vec2(name.size().x + space, drop), name.size().y)
+    } else {
+        (vec2(0.0, name.size().y), name.size().y + asks.size().y)
+    };
+
+    // What for, in the lines that are left.
+    let font = fmt(13.5, pal.text);
+    let row = p.fonts_mut(|f| f.row_height(&font.font_id));
+    let room = BUBBLE_BOTTOM - BUBBLE_TOP - 2.0 * BUBBLE_PAD.y - BUBBLE_GAP;
+    let rows = (room - header_h - footer.size().y) / row;
+    let task = clipped(&view.task, font, (rows as usize).max(1));
+
+    let footer_at = header_h + task.size().y + BUBBLE_GAP;
+    vec![
+        (Vec2::ZERO, name),
+        (asks_at, asks),
+        (vec2(0.0, header_h), task),
+        (vec2(0.0, footer_at), footer),
+    ]
+}
+
+fn paint_bubble(p: &Painter, view: &View, dark: bool) {
+    let Some(agent) = &view.agent else { return };
+    let pal = BubblePalette::new(dark);
+    let text = bubble_text(p, view, agent, &pal);
+    let text_size = text
+        .iter()
+        .fold(Vec2::ZERO, |s, (at, galley)| s.max(*at + galley.size()));
+    let size = text_size + BUBBLE_PAD * 2.0;
     let right = BELL_C.x - DISC_R - 14.0;
-    let bottom = BELL_C.y + 10.0;
-    let min = pos2((right - size.x).max(2.0), (bottom - size.y).max(2.0));
+    let min = pos2(
+        (right - size.x).max(2.0),
+        (BUBBLE_BOTTOM - size.y).max(BUBBLE_TOP),
+    );
     let rect = Rect::from_min_size(min, size);
     let radius = 12.0;
 
@@ -1066,7 +1195,9 @@ fn paint_bubble(p: &Painter, view: &View, dark: bool) {
     ));
     p.line_segment([base_top + vec2(0.5, 0.0), tip], border);
     p.line_segment([base_bot + vec2(0.5, 0.0), tip], border);
-    p.galley(rect.min + pad, galley, pal.text);
+    for (at, galley) in text {
+        p.galley(rect.min + BUBBLE_PAD + at, galley, pal.text);
+    }
 }
 
 // ------------------------------------------------------------------------------------
@@ -1249,7 +1380,8 @@ fn open_path(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 impl BellApp {
-    fn settings_viewport(&mut self, ctx: &egui::Context) {
+    /// `own_input`: what arrives now may come from Deskbell's own actions.
+    fn settings_viewport(&mut self, ctx: &egui::Context, own_input: bool) {
         let builder = egui::ViewportBuilder::default()
             .with_title(SETTINGS_TITLE)
             .with_icon(self.settings_icon.clone())
@@ -1263,15 +1395,48 @@ impl BellApp {
                 if ui.ctx().input(|i| i.viewport().close_requested()) {
                     self.show_settings = false;
                 }
-                // Hardware mode: an agent must not be able to change its own
-                // permissions here. Software-generated clicks don't reach the
-                // widgets, and keyboard navigation/activation is off (it can't be
-                // told apart reliably), so changes only stick with a real click.
+                // An agent must not be able to change its own permissions here,
+                // so nothing done with Deskbell's own tools reaches the widgets.
+                if own_input {
+                    let pointer = |i: &egui::InputState| {
+                        i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()
+                    };
+                    if ui.ctx().input(pointer) {
+                        ui.disable();
+                    }
+                    ui.ctx().input_mut(|i| {
+                        i.events.retain(|e| {
+                            !matches!(
+                                e,
+                                egui::Event::Key { .. }
+                                    | egui::Event::Text(_)
+                                    | egui::Event::Paste(_)
+                                    | egui::Event::Ime(_)
+                            )
+                        })
+                    });
+                }
+                // Hardware mode: neither do other software-generated clicks,
+                // and keyboard navigation/activation is off (it can't be told
+                // apart reliably), so changes only stick with a real click.
                 if self.shared.hardware_detection() {
-                    let injected_click = ui
-                        .ctx()
-                        .input(|i| i.pointer.any_pressed() || i.pointer.any_released())
-                        && crate::hook::last_button_was_injected();
+                    let injected_click = ui.ctx().input(|i| {
+                        if !i.pointer.any_pressed() && !i.pointer.any_released() {
+                            return false;
+                        }
+                        let vp = i.viewport();
+                        let ppp = vp.native_pixels_per_point.unwrap_or(1.0);
+                        !vp.inner_rect.is_some_and(|inner| {
+                            // Letting go may happen outside, after dragging.
+                            let area = if i.pointer.any_pressed() {
+                                screen_px(inner, ppp)
+                            } else {
+                                [i32::MIN / 2, i32::MIN / 2, i32::MAX / 2, i32::MAX / 2]
+                            };
+                            crate::hook::last_physical_button()
+                                .is_some_and(|e| e.explains_click_in(area))
+                        })
+                    });
                     if injected_click {
                         ui.disable();
                     }
@@ -1431,10 +1596,7 @@ impl BellApp {
                             let result = crate::install::install()
                                 .and_then(|t| crate::install::relaunch(&t));
                             match result {
-                                Ok(()) => ui.ctx().send_viewport_cmd_to(
-                                    egui::ViewportId::ROOT,
-                                    ViewportCommand::Close,
-                                ),
+                                Ok(()) => close(ui.ctx()),
                                 Err(e) => self.saved_msg = Some((e, Instant::now())),
                             }
                         }
@@ -1631,7 +1793,7 @@ impl BellApp {
             ui.radio_value(
                 &mut d.detection,
                 Detection::Movement,
-                "Any cursor movement counts, except this server's own tools (typing isn't detected)",
+                "Any cursor movement counts, except this server's own tools (typing only delays auto-allow)",
             );
             if hook_active {
                 let (hw, inj) = crate::hook::totals();
@@ -1816,5 +1978,59 @@ impl SettingsInfo {
             install: crate::install::status(),
             clients: crate::clients::all(&exe, &url),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agents_text_cannot_push_out_the_approval_lines() {
+        let view = |agent: &str, task: &str, waiting| View {
+            request: Some(0),
+            own_input: false,
+            agent: Some(agent.into()),
+            task: task.into(),
+            holding: false,
+            reason: None,
+            remaining: None,
+            lease: Duration::from_secs(60),
+            auto_in: Some(Duration::from_secs(30)),
+            waiting,
+            cursor: None,
+            typing_counts: false,
+            auto_fire: false,
+        };
+        let max = vec2(
+            BUBBLE_TEXT_W,
+            BUBBLE_BOTTOM - BUBBLE_TOP - 2.0 * BUBBLE_PAD.y,
+        );
+        let long_name = "W".repeat(crate::mcp::MAX_AGENT_CHARS);
+        let long_words = "please ".repeat(43);
+        let long_word = "W".repeat(300);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let pal = BubblePalette::new(true);
+            for name in ["Claude", &long_name] {
+                for task in ["", "Fill in the form", &long_words, &long_word] {
+                    for waiting in [1, 12] {
+                        let v = view(name, task, waiting);
+                        let blocks = bubble_text(ui.painter(), &v, name, &pal);
+                        for (at, galley) in &blocks {
+                            let end = *at + galley.size();
+                            assert!(end.x <= max.x + 0.5 && end.y <= max.y + 0.5, "{end:?}");
+                        }
+                        let (at, footer) = blocks.last().unwrap();
+                        assert!(!footer.elided);
+                        assert!(footer.text().starts_with("Click to allow"));
+                        assert!(footer.text().contains("Auto-allows in 30s"));
+                        let task = &blocks[2];
+                        assert!(task.0.y + task.1.size().y <= at.y);
+                    }
+                }
+            }
+        });
+        output.textures_delta.clear(); // nothing is painted
     }
 }

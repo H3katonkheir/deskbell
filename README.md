@@ -8,7 +8,7 @@ for computer-use / GUI automation tasks while you're also working.
   control and *for what task*.
 - **Click the bell** to allow; **right-click** to deny.
 - If you leave the computer alone for **30 s** (configurable) while it rings, access is granted
-  automatically.
+  automatically. Every request gets its own countdown.
 - One agent at a time; everyone else waits in a **queue** (shown as a `+N` badge).
 - Access is a **1-minute lease** (configurable) that the agent can renew. A ring around the
   bell shows the time left.
@@ -223,16 +223,24 @@ Settings → *How the bell knows it's you*:
   mouse more than the threshold, pressing a button or the wheel, or (optional, on by default)
   pressing a key. As a result:
   * agents may use **their own computer-use tools** while they hold the lease;
-  * your typing takes control back, and it also stops the bell auto-allowing while you type;
+  * your typing takes control back, and it also stops the bell auto-allowing while you type
+    (even if you switch off taking control back);
   * **software-generated clicks on the bell are ignored**, so an agent can't approve itself or
-    close the bell.
+    close the bell. A click only counts together with a physical mouse button event in the same
+    place, so touch and pen input don't work on the bell and its settings in this mode.
 
   Cursor jumps that come with no input event at all (`SetCursorPos`, or input over elevated
   windows that the hook can't see) count as you by default; you can switch that off for agents
   whose tools use `SetCursorPos`.
 * **Any movement** (the only mode on macOS/Linux for now). The cursor moving more than the
   threshold from where it was after the agent's last action counts as you. Only deskbell's own
-  tools are excluded, so agents must use them. Typing can't be detected in this mode.
+  tools are excluded, so agents must use them. Typing doesn't take control back in this mode, but
+  it does delay auto-allowing: the bell asks the system how long ago the last input was.
+
+In both modes, clicks and key presses made with deskbell's own tools are ignored by the bell, its
+menu and its settings, a click right after a new request appears doesn't count (it was meant for
+what was there before), and nothing is allowed automatically, by auto-fire either, while the bell
+can't read the cursor position. The bell only closes from its menu, not with Alt+F4 or Cmd+Q.
 
 ## Things to be aware of
 
@@ -281,7 +289,7 @@ cargo run       # start the widget (debug build has a console window on Windows)
 
 Source layout: `broker.rs` (pure state machine), `state.rs` (shared state + waiting),
 `input.rs` (cursor monitor + enigo actions + key parsing), `hook.rs` (Windows physical-vs-injected
-input detection), `mcp.rs` (protocol + tools), `http.rs` (Streamable HTTP endpoint),
+input detection), `idle.rs` (system idle time), `mcp.rs` (protocol + tools), `http.rs` (Streamable HTTP endpoint),
 `bridge.rs` (stdio ↔ HTTP), `ui.rs` (widget + settings), `clients.rs` (MCP client install
 shortcuts), `update.rs` + `manifest.rs` (signed self-update), `icon.rs`, `config.rs`. The Claude
 Code plugin is `.claude-plugin/` + `skills/deskbell/SKILL.md`; check it with

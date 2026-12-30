@@ -10,6 +10,7 @@ mod config;
 mod hook;
 mod http;
 mod icon;
+mod idle;
 mod input;
 mod install;
 mod manifest;

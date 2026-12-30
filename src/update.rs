@@ -328,10 +328,7 @@ pub fn start(ctx: egui::Context, automatic: bool) -> Handle {
                         match apply(update, &exe) {
                             Ok(()) => {
                                 // The new bell waits for this one to let go of the port.
-                                ctx.send_viewport_cmd_to(
-                                    egui::ViewportId::ROOT,
-                                    egui::ViewportCommand::Close,
-                                );
+                                crate::ui::close(&ctx);
                                 return;
                             }
                             Err(reason) => set_state(State::Failed(reason)),
