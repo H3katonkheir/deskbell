@@ -252,6 +252,10 @@ menu and its settings, a click right after a new request appears doesn't count (
 what was there before), and nothing is allowed automatically, by auto-fire either, while the bell
 can't read the cursor position. The bell only closes from its menu, not with Alt+F4 or Cmd+Q.
 
+Either way, taking control back also stops an action that is still running, such as a long
+text being typed or a drag. What was already done stays done, and the agent is told how far
+it got.
+
 ### Full-screen apps
 
 Several times a second the bell checks whether the window you're working in is full screen. If

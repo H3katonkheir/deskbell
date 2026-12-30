@@ -3,7 +3,7 @@
 use crate::broker::Status;
 use crate::state::Shared;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -59,7 +59,15 @@ pub fn spawn_monitor(shared: Arc<Shared>) {
                 let since_sample = last_sample.elapsed();
                 last_sample = Instant::now();
                 if let Some(p) = pos {
-                    if shared.hardware_detection() {
+                    let hardware = shared.hardware_detection();
+                    // Where typing isn't seen, only the system's idle time
+                    // tells. Input that came with cursor movement is left to
+                    // the movement checks, which tolerate jitter.
+                    let typing_seen = hardware && crate::hook::keyboard_active();
+                    let idle = if typing_seen { None } else { idle_clock.idle() };
+                    let other_input = last_pos == Some(p) && idle.is_some_and(|d| d < since_sample);
+                    let observable = typing_seen || idle.is_some();
+                    if hardware {
                         let mut delta = (activity.hw_dx, activity.hw_dy);
                         // The cursor moved but no input event explains it
                         // (SetCursorPos, or input hidden from the hook).
@@ -76,23 +84,20 @@ pub fn spawn_monitor(shared: Arc<Shared>) {
                         shared.with(|b, now| {
                             b.observe_cursor(p);
                             b.on_user_input(delta, activity.hw_buttons > 0 || typed, now);
-                            b.set_observable(true, now);
+                            b.set_observable(observable, now);
                             // Typing always delays automatic grants, even
                             // where it doesn't take control back.
                             if activity.hw_keys > 0 {
                                 b.on_presence(now);
                             }
+                            if other_input {
+                                b.on_other_input(now);
+                            }
                         });
                     } else {
-                        // Typing isn't seen here, only the system's idle time.
-                        // Input that came with cursor movement is left to
-                        // `on_cursor`, which tolerates jitter.
-                        let idle = idle_clock.idle();
-                        let other_input =
-                            last_pos == Some(p) && idle.is_some_and(|d| d < since_sample);
                         shared.with(|b, now| {
                             b.on_cursor(p, now);
-                            b.set_observable(idle.is_some(), now);
+                            b.set_observable(observable, now);
                             if other_input {
                                 b.on_other_input(now);
                             }
@@ -181,6 +186,33 @@ enum Segment<'a> {
     Key(Key),
 }
 
+impl Segment<'_> {
+    fn chars(&self) -> usize {
+        match self {
+            Self::Text(t) => t.chars().count(),
+            Self::Key(_) => 1,
+        }
+    }
+}
+
+/// [`segments`], with the text runs cut into pieces of [`TYPE_CHUNK`] characters.
+fn steps(text: &str) -> Vec<Segment<'_>> {
+    let mut out = Vec::new();
+    for seg in segments(text) {
+        let Segment::Text(mut rest) = seg else {
+            out.push(seg);
+            continue;
+        };
+        while let Some((cut, _)) = rest.char_indices().nth(TYPE_CHUNK) {
+            let (piece, tail) = rest.split_at(cut);
+            out.push(Segment::Text(piece));
+            rest = tail;
+        }
+        out.push(Segment::Text(rest));
+    }
+    out
+}
+
 /// Split text into plain runs and Enter/Tab key presses. enigo's own `text()`
 /// sends '\n' and '\t' both as a key press *and* as a character on Windows,
 /// which doubles them, so we never pass those characters to it.
@@ -214,8 +246,18 @@ fn segments(text: &str) -> Vec<Segment<'_>> {
     out
 }
 
+/// Characters that take Shift on a US keyboard.
+fn needs_shift(c: char) -> bool {
+    c.is_ascii_uppercase() || "~!@#$%^&*()_+{}|:\"<>?".contains(c)
+}
+
 /// Parse a combination such as `ctrl+shift+t`, `enter`, `alt+f4` or `a`.
+/// A character on its own is kept as it is: `A` is a capital, `+` a plus.
 pub fn parse_keys(combo: &str) -> Result<Vec<Key>, String> {
+    let mut chars = combo.trim().chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return Ok(vec![Key::Unicode(c)]);
+    }
     let mut keys = Vec::new();
     // "ctrl++" means ctrl and the plus key
     let combo = combo.trim();
@@ -290,103 +332,244 @@ fn sleep_ms(ms: u64) {
     thread::sleep(Duration::from_millis(ms));
 }
 
-fn run(e: &mut Enigo, action: &Action) -> Result<(), enigo::InputError> {
-    match *action {
-        Action::Type { ref text } => {
-            for seg in segments(text) {
-                match seg {
-                    Segment::Text(t) => e.text(t)?,
-                    Segment::Key(k) => e.key(k, Direction::Click)?,
-                }
-                sleep_ms(5);
-            }
-        }
-        Action::Keys { ref keys, repeat } => {
-            let (last, held) = keys
-                .split_last()
-                .expect("parse_keys returns at least one key");
-            for i in 0..repeat.clamp(1, 50) {
-                if i > 0 {
-                    sleep_ms(30);
-                }
-                for k in held {
-                    e.key(*k, Direction::Press)?;
-                }
-                let r = e.key(*last, Direction::Click);
-                // Always release the modifiers, even if the main key failed.
-                for k in held.iter().rev() {
-                    e.key(*k, Direction::Release)?;
-                }
-                r?;
-            }
-        }
-        Action::Move { x, y } => e.move_mouse(x, y, Coordinate::Abs)?,
-        Action::Click { at, button, count } => {
-            if let Some((x, y)) = at {
-                e.move_mouse(x, y, Coordinate::Abs)?;
-                sleep_ms(30);
-            }
-            for i in 0..count.clamp(1, 3) {
-                if i > 0 {
-                    sleep_ms(40);
-                }
-                e.button(button.enigo(), Direction::Click)?;
-            }
-        }
-        Action::Drag { from, to, button } => {
-            e.move_mouse(from.0, from.1, Coordinate::Abs)?;
-            sleep_ms(50);
-            e.button(button.enigo(), Direction::Press)?;
-            sleep_ms(50);
-            const STEPS: i32 = 12;
-            for i in 1..=STEPS {
-                let x = from.0 + (to.0 - from.0) * i / STEPS;
-                let y = from.1 + (to.1 - from.1) * i / STEPS;
-                e.move_mouse(x, y, Coordinate::Abs)?;
-                sleep_ms(16);
-            }
-            sleep_ms(50);
-            e.button(button.enigo(), Direction::Release)?;
-        }
-        Action::Scroll {
-            at,
-            amount,
-            horizontal,
-        } => {
-            if let Some((x, y)) = at {
-                e.move_mouse(x, y, Coordinate::Abs)?;
-                sleep_ms(30);
-            }
-            let axis = if horizontal {
-                Axis::Horizontal
-            } else {
-                Axis::Vertical
-            };
-            e.scroll(amount, axis)?;
-        }
+/// Why an action ended early.
+enum Stop {
+    /// The session no longer holds the lease.
+    Lost(Status),
+    Input(enigo::InputError),
+}
+
+impl From<enigo::InputError> for Stop {
+    fn from(e: enigo::InputError) -> Self {
+        Self::Input(e)
     }
-    Ok(())
+}
+
+/// Characters typed between two checks, and the pause after them. Without the
+/// pause thousands of keystrokes could be queued before the user is noticed.
+const TYPE_CHUNK: usize = 5;
+const TYPE_PAUSE_MS: u64 = 5;
+/// Wheel notches turned between two checks.
+const SCROLL_CHUNK: i32 = 5;
+
+/// A running action: injects input in small steps, and checks before each one
+/// that the user hasn't taken control back.
+struct Runner<'a, E> {
+    e: &'a mut E,
+    shared: &'a Shared,
+    session: &'a str,
+    /// Something has been injected already.
+    started: bool,
+    /// Characters typed so far, of how many.
+    typed: Option<(usize, usize)>,
+}
+
+impl<E: Mouse + Keyboard> Runner<'_, E> {
+    fn check(&mut self) -> Result<(), Stop> {
+        let pos = if self.shared.hardware_detection() {
+            None
+        } else {
+            Some(self.e.location()?)
+        };
+        self.shared
+            .with(|b, now| b.check_action(self.session, pos, now))
+            .map_err(Stop::Lost)
+    }
+
+    fn pause(&mut self, ms: u64) -> Result<(), Stop> {
+        sleep_ms(ms);
+        self.check()
+    }
+
+    fn move_to(&mut self, (x, y): Point) -> Result<(), Stop> {
+        let before = self.e.location()?;
+        self.e.move_mouse(x, y, Coordinate::Abs)?;
+        // The position can lag behind the move for a moment (macOS), and never
+        // gets there if the target is off screen.
+        let mut pos = self.e.location()?;
+        for _ in 0..10 {
+            if pos == (x, y) {
+                break;
+            }
+            sleep_ms(2);
+            pos = self.e.location()?;
+        }
+        self.shared.with(|b, _| b.action_moved_cursor(before, pos));
+        Ok(())
+    }
+
+    fn run(&mut self, action: &Action) -> Result<(), Stop> {
+        self.check()?;
+        self.started = true;
+        match *action {
+            Action::Type { ref text } => self.type_text(text)?,
+            Action::Keys { ref keys, repeat } => {
+                for i in 0..repeat.clamp(1, 50) {
+                    if i > 0 {
+                        self.pause(30)?;
+                    }
+                    self.press(keys)?;
+                }
+            }
+            Action::Move { x, y } => self.move_to((x, y))?,
+            Action::Click { at, button, count } => {
+                if let Some(p) = at {
+                    self.move_to(p)?;
+                    self.pause(30)?;
+                }
+                for i in 0..count.clamp(1, 3) {
+                    if i > 0 {
+                        self.pause(40)?;
+                    }
+                    self.e.button(button.enigo(), Direction::Click)?;
+                }
+            }
+            Action::Drag { from, to, button } => {
+                self.move_to(from)?;
+                self.pause(50)?;
+                let pressed = self.e.button(button.enigo(), Direction::Press);
+                let dragged = match pressed {
+                    Ok(()) => self.drag(from, to),
+                    Err(e) => Err(e.into()),
+                };
+                // Never leave the button down, whatever went wrong.
+                let released = self.e.button(button.enigo(), Direction::Release);
+                dragged?;
+                released?;
+            }
+            Action::Scroll {
+                at,
+                amount,
+                horizontal,
+            } => {
+                if let Some(p) = at {
+                    self.move_to(p)?;
+                    self.pause(30)?;
+                }
+                let axis = if horizontal {
+                    Axis::Horizontal
+                } else {
+                    Axis::Vertical
+                };
+                let mut left = amount;
+                while left != 0 {
+                    let n = left.clamp(-SCROLL_CHUNK, SCROLL_CHUNK);
+                    self.e.scroll(n, axis)?;
+                    left -= n;
+                    if left != 0 {
+                        self.pause(10)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn drag(&mut self, from: Point, to: Point) -> Result<(), Stop> {
+        const STEPS: i32 = 12;
+        self.pause(50)?;
+        for i in 1..=STEPS {
+            self.move_to((
+                from.0 + (to.0 - from.0) * i / STEPS,
+                from.1 + (to.1 - from.1) * i / STEPS,
+            ))?;
+            self.pause(16)?;
+        }
+        self.pause(50)
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), Stop> {
+        let steps = steps(text);
+        let total = steps.iter().map(Segment::chars).sum();
+        let mut done = 0;
+        self.typed = Some((0, total));
+        for (i, step) in steps.iter().enumerate() {
+            if i > 0 {
+                self.pause(TYPE_PAUSE_MS)?;
+            }
+            match step {
+                Segment::Text(t) => self.e.text(t)?,
+                Segment::Key(k) => self.e.key(*k, Direction::Click)?,
+            }
+            done += step.chars();
+            self.typed = Some((done, total));
+        }
+        Ok(())
+    }
+
+    /// Press the last key while holding the others.
+    fn press(&mut self, keys: &[Key]) -> Result<(), Stop> {
+        let (last, held) = keys
+            .split_last()
+            .expect("parse_keys returns at least one key");
+        if let ([], Key::Unicode(c)) = (held, *last)
+            && needs_shift(c)
+        {
+            // As a key, Windows and macOS would press it without Shift.
+            self.e.text(c.encode_utf8(&mut [0; 4]))?;
+            return Ok(());
+        }
+        let mut result = Ok(());
+        let mut down = 0;
+        for k in held {
+            result = self.e.key(*k, Direction::Press);
+            if result.is_err() {
+                break;
+            }
+            down += 1;
+        }
+        if result.is_ok() {
+            result = self.e.key(*last, Direction::Click);
+        }
+        // Always release every modifier, even if something failed.
+        for k in held[..down].iter().rev() {
+            result = result.and(self.e.key(*k, Direction::Release));
+        }
+        Ok(result?)
+    }
 }
 
 /// Perform an action on behalf of `session`, which must hold the lease.
 /// Returns the cursor position afterwards.
-pub fn perform(
-    shared: &Shared,
-    session: &str,
-    action: &Action,
-) -> Result<(i32, i32), PerformError> {
+pub fn perform(shared: &Shared, session: &str, action: &Action) -> Result<Point, PerformError> {
+    // One at a time: two actions would take each other's cursor movement for
+    // the user's.
+    static RUNNING: Mutex<()> = Mutex::new(());
+    let _running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
     shared
         .with(|b, now| b.begin_action(session, now))
         .map_err(PerformError::NoLease)?;
-    let mut acting = Acting { shared, pos: None };
-    let result = enigo(true).and_then(|mut e| {
-        run(&mut e, action).map_err(|err| format!("input simulation failed: {err}"))?;
-        e.location()
-            .map_err(|err| format!("cannot read cursor position: {err}"))
-    });
-    acting.pos = result.as_ref().ok().copied();
-    drop(acting);
-    result.map_err(PerformError::Input)
+    let _acting = Acting { shared };
+    let mut e = enigo(true).map_err(PerformError::Input)?;
+    perform_with(&mut e, shared, session, action)
+}
+
+fn perform_with<E: Mouse + Keyboard>(
+    e: &mut E,
+    shared: &Shared,
+    session: &str,
+    action: &Action,
+) -> Result<Point, PerformError> {
+    let mut runner = Runner {
+        e,
+        shared,
+        session,
+        started: false,
+        typed: None,
+    };
+    match runner.run(action) {
+        Ok(()) => e
+            .location()
+            .map_err(|err| PerformError::Input(format!("cannot read cursor position: {err}"))),
+        Err(Stop::Lost(status)) if !runner.started => Err(PerformError::NoLease(status)),
+        Err(Stop::Lost(status)) => Err(PerformError::Stopped {
+            status,
+            typed: runner.typed,
+        }),
+        Err(Stop::Input(err)) => Err(PerformError::Input(format!(
+            "input simulation failed: {err}"
+        ))),
+    }
 }
 
 /// Ends an action when dropped, even if input simulation panics: otherwise
@@ -394,18 +577,23 @@ pub fn perform(
 /// ignore the user's mouse for good.
 struct Acting<'a> {
     shared: &'a Shared,
-    pos: Option<Point>,
 }
 
 impl Drop for Acting<'_> {
     fn drop(&mut self) {
-        let pos = self.pos;
-        self.shared.with(|b, now| b.end_action(pos, now));
+        self.shared.with(|b, now| b.end_action(now));
     }
 }
 
 pub enum PerformError {
+    /// Nothing was done.
     NoLease(Status),
+    /// The lease ended while the action was running.
+    Stopped {
+        status: Status,
+        /// Characters typed, of how many (only for typing).
+        typed: Option<(usize, usize)>,
+    },
     Input(String),
 }
 
@@ -437,7 +625,15 @@ mod tests {
             parse_keys("ctrl++").unwrap(),
             vec![Key::Control, Key::Unicode('+')]
         );
+        assert_eq!(parse_keys("+").unwrap(), vec![Key::Unicode('+')]);
+        assert_eq!(parse_keys("A").unwrap(), vec![Key::Unicode('A')]);
+        assert_eq!(parse_keys(" a ").unwrap(), vec![Key::Unicode('a')]);
+        assert_eq!(
+            parse_keys("ctrl+A").unwrap(),
+            vec![Key::Control, Key::Unicode('a')]
+        );
         assert!(parse_keys("ctrl+").is_err());
+        assert!(parse_keys("++").is_err());
         assert!(parse_keys("hyper+x").is_err());
         assert!(parse_keys("").is_err());
     }
@@ -461,5 +657,209 @@ mod tests {
         );
         assert_eq!(segments("\n\n"), vec![K(Key::Return), K(Key::Return)]);
         assert_eq!(segments(""), vec![]);
+    }
+
+    /// Records what is injected. After `user_moves_after` events the "user"
+    /// pushes the mouse; the event numbered `fail_at` fails.
+    #[derive(Default)]
+    struct FakeInput {
+        pos: Point,
+        log: Vec<String>,
+        user_moves_after: Option<usize>,
+        fail_at: Option<usize>,
+    }
+
+    impl FakeInput {
+        fn event(&mut self, what: String) -> enigo::InputResult<()> {
+            if self.fail_at == Some(self.log.len()) {
+                self.fail_at = None;
+                return Err(enigo::InputError::Simulate("test"));
+            }
+            self.log.push(what);
+            if self.user_moves_after == Some(self.log.len()) {
+                self.pos.0 += 50;
+            }
+            Ok(())
+        }
+    }
+
+    impl Mouse for FakeInput {
+        fn button(&mut self, b: Button, d: Direction) -> enigo::InputResult<()> {
+            self.event(format!("{b:?} {d:?}"))
+        }
+        fn move_mouse(&mut self, x: i32, y: i32, _: Coordinate) -> enigo::InputResult<()> {
+            self.pos = (x, y);
+            self.event(format!("move {x},{y}"))
+        }
+        fn scroll(&mut self, n: i32, _: Axis) -> enigo::InputResult<()> {
+            self.event(format!("scroll {n}"))
+        }
+        fn main_display(&self) -> enigo::InputResult<(i32, i32)> {
+            Ok((1920, 1080))
+        }
+        fn location(&self) -> enigo::InputResult<(i32, i32)> {
+            Ok(self.pos)
+        }
+    }
+
+    impl Keyboard for FakeInput {
+        fn fast_text(&mut self, _: &str) -> enigo::InputResult<Option<()>> {
+            Ok(None)
+        }
+        fn text(&mut self, t: &str) -> enigo::InputResult<()> {
+            self.event(format!("text {t}"))
+        }
+        fn key(&mut self, k: Key, d: Direction) -> enigo::InputResult<()> {
+            self.event(format!("{k:?} {d:?}"))
+        }
+        fn raw(&mut self, _: u16, _: Direction) -> enigo::InputResult<()> {
+            unimplemented!()
+        }
+    }
+
+    /// Run an action for a session that holds the lease, well past the grace
+    /// period after the grant.
+    fn act(e: &mut FakeInput, action: Action) -> Result<Point, PerformError> {
+        let shared = Shared::new(crate::config::Config::default());
+        let granted = std::time::Instant::now() - Duration::from_secs(5);
+        shared.with(|b, _| {
+            b.on_cursor(e.pos, granted);
+            b.request("s", "Agent", "task", granted);
+            assert!(b.user_allow(granted));
+        });
+        assert!(shared.with(|b, now| b.begin_action("s", now)).is_ok());
+        perform_with(e, &shared, "s", &action)
+    }
+
+    fn drag() -> Action {
+        Action::Drag {
+            from: (0, 0),
+            to: (600, 600),
+            button: MouseButton::Left,
+        }
+    }
+
+    #[test]
+    fn typing_runs_to_the_end_when_left_alone() {
+        let mut e = FakeInput::default();
+        let action = Action::Type {
+            text: "Héllo wörld\n".into(),
+        };
+        assert!(act(&mut e, action).is_ok());
+        assert_eq!(
+            e.log,
+            ["text Héllo", "text  wörl", "text d", "Return Click"]
+        );
+    }
+
+    #[test]
+    fn typing_stops_when_the_user_moves_the_mouse() {
+        let mut e = FakeInput {
+            user_moves_after: Some(3),
+            ..Default::default()
+        };
+        let text = "\n".repeat(400);
+        let Err(PerformError::Stopped { status, typed }) = act(&mut e, Action::Type { text })
+        else {
+            panic!("should have been stopped")
+        };
+        assert_eq!(typed, Some((3, 400)));
+        assert_eq!(e.log.len(), 3);
+        assert_eq!(
+            status,
+            Status::Idle {
+                last: Some(crate::broker::Ended::RevokedByMovement)
+            }
+        );
+    }
+
+    #[test]
+    fn repeats_and_scrolling_stop_too() {
+        for action in [
+            Action::Keys {
+                keys: parse_keys("down").unwrap(),
+                repeat: 50,
+            },
+            Action::Scroll {
+                at: None,
+                amount: -100,
+                horizontal: false,
+            },
+        ] {
+            let mut e = FakeInput {
+                user_moves_after: Some(2),
+                ..Default::default()
+            };
+            assert!(matches!(
+                act(&mut e, action),
+                Err(PerformError::Stopped { typed: None, .. })
+            ));
+            assert_eq!(e.log.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_drag_always_lets_go_of_the_button() {
+        // Events: move, press, 12 moves, release.
+        let mut e = FakeInput::default();
+        assert!(act(&mut e, drag()).is_ok());
+        assert_eq!(e.log.len(), 15);
+        assert_eq!(e.log.last().unwrap(), "Left Release");
+
+        let mut e = FakeInput {
+            user_moves_after: Some(2),
+            ..Default::default()
+        };
+        assert!(matches!(
+            act(&mut e, drag()),
+            Err(PerformError::Stopped { .. })
+        ));
+        assert_eq!(e.log.len(), 3);
+        assert_eq!(e.log.last().unwrap(), "Left Release");
+
+        let mut e = FakeInput {
+            fail_at: Some(6),
+            ..Default::default()
+        };
+        assert!(matches!(act(&mut e, drag()), Err(PerformError::Input(_))));
+        assert_eq!(e.log.last().unwrap(), "Left Release");
+    }
+
+    #[test]
+    fn a_failed_combination_releases_its_modifiers() {
+        for (fail_at, expected) in [
+            (1, vec!["Control Press", "Control Release"]),
+            (
+                2,
+                vec![
+                    "Control Press",
+                    "Shift Press",
+                    "Shift Release",
+                    "Control Release",
+                ],
+            ),
+        ] {
+            let mut e = FakeInput {
+                fail_at: Some(fail_at),
+                ..Default::default()
+            };
+            let keys = parse_keys("ctrl+shift+t").unwrap();
+            assert!(act(&mut e, Action::Keys { keys, repeat: 1 }).is_err());
+            assert_eq!(e.log, expected);
+        }
+    }
+
+    #[test]
+    fn a_lone_shifted_character_is_sent_as_text() {
+        for (keys, expected) in [
+            ("+", "text +"),
+            ("A", "text A"),
+            ("a", "Unicode('a') Click"),
+        ] {
+            let mut e = FakeInput::default();
+            let keys = parse_keys(keys).unwrap();
+            assert!(act(&mut e, Action::Keys { keys, repeat: 1 }).is_ok());
+            assert_eq!(e.log, [expected]);
+        }
     }
 }

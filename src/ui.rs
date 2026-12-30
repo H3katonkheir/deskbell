@@ -371,6 +371,7 @@ impl eframe::App for BellApp {
         let ctx = ui.ctx().clone();
         let now = Instant::now();
         let typing_counts = self.shared.hardware_detection()
+            && crate::hook::keyboard_active()
             && self.shared.config.lock().unwrap().keyboard_takes_back;
         // Input that arrived since the last frame could be up to that old.
         let input_since = self.last_frame.min(now);
@@ -1847,12 +1848,22 @@ impl BellApp {
                     "Not available on this platform yet."
                 });
                 let enabled = hook_active && d.detection == Detection::Hardware;
-                ui.add_enabled_ui(enabled, |ui| {
+                let typing_seen = crate::hook::keyboard_active();
+                ui.add_enabled_ui(enabled && typing_seen, |ui| {
                     switch_row(
                         ui,
                         &mut d.keyboard_takes_back,
                         "Typing on my keyboard also takes control back",
                     );
+                });
+                if enabled && !typing_seen {
+                    ui.weak(
+                        "Typing isn't detected right now: the keyboard hook could not be \
+                         installed. deskbell keeps retrying; until then, move the mouse to take \
+                         control back.",
+                    );
+                }
+                ui.add_enabled_ui(enabled, |ui| {
                     switch_row(
                         ui,
                         &mut d.unexplained_moves_are_user,

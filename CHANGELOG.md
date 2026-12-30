@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Taking control back, or the lease ending, now also stops an action that is
+  still running (typing, key repeats, scrolling, drags), on every platform.
+  The agent is told how far it got.
+- Actions run one at a time.
+- A drag that fails partway no longer leaves the mouse button pressed, and a
+  failed shortcut releases its modifier keys.
+- `press_keys` can press `+` on its own, and types `A` as a capital.
+- Windows: if the keyboard hook can't be installed, the bell no longer says
+  that typing takes control back, and the settings say why.
 - The bell hides while you're in a full-screen app, and requests are declined
   automatically instead of ringing (or being auto-allowed) unseen. The agent is
   told why. On by default; Settings → Behaviour turns it off.
