@@ -1,6 +1,6 @@
 [package]
 name = "deskbell"
-version = "1.1.1"
+version = "1.1.0"
 edition = "2024"
 # The dependencies' minimum (egui 0.37). CI checks it; keep ci.yml's msrv job in sync.
 rust-version = "1.95"
