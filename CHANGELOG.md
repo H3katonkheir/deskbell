@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.1.0 (2026-12-31)
+## v1.1.1 (2026-12-31)
 
 - The bell hides while you're in a full-screen app, and requests are declined
   automatically instead of ringing (or being auto-allowed) unseen. The agent is
