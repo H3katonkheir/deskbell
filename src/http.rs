@@ -578,21 +578,27 @@ pub mod tests {
     fn calls_at_the_same_time_are_limited() {
         let (shared, port) = serve();
         let session = start_session(port);
+        // Slots are freed just after the answer is sent, so wait for that before
+        // changing the count.
+        let wait_for_calls = |calls| {
+            wait_until("slot freed", || {
+                shared.calls_in_progress.load(Ordering::SeqCst) == calls
+            });
+        };
+        wait_for_calls(0);
         shared
             .calls_in_progress
             .store(MAX_CALLS - 1, Ordering::SeqCst);
         let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
-        // The slot is freed just after the answer is sent.
         for _ in 0..3 {
             assert_eq!(post(port, &session, &ping).0, 200);
-            wait_until("slot freed", || {
-                shared.calls_in_progress.load(Ordering::SeqCst) == MAX_CALLS - 1
-            });
+            wait_for_calls(MAX_CALLS - 1);
         }
         // Then only messages that are answered at once get through.
         shared.calls_in_progress.store(MAX_CALLS, Ordering::SeqCst);
         assert_eq!(post(port, &session, &request_control(2)).0, 503);
         assert_eq!(post(port, &session, &cancel(3)).0, 202);
+        wait_for_calls(MAX_CALLS);
         shared
             .calls_in_progress
             .store(MAX_CALLS + RESERVED, Ordering::SeqCst);
