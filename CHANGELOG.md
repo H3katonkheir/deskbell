@@ -1,7 +1,10 @@
 # Changelog
 
-## Unreleased
+## v1.1.0 (2026-12-31)
 
+- The bell hides while you're in a full-screen app, and requests are declined
+  automatically instead of ringing (or being auto-allowed) unseen. The agent is
+  told why. On by default; Settings → Behaviour turns it off.
 - A request the agent has cancelled, or whose connection has closed, leaves
   the queue instead of ringing on and being allowed later.
 - Actions an agent sends together run one at a time, in the order sent.
@@ -20,9 +23,6 @@
 - `press_keys` can press `+` on its own, and types `A` as a capital.
 - Windows: if the keyboard hook can't be installed, the bell no longer says
   that typing takes control back, and the settings say why.
-- The bell hides while you're in a full-screen app, and requests are declined
-  automatically instead of ringing (or being auto-allowed) unseen. The agent is
-  told why. On by default; Settings → Behaviour turns it off.
 - Dependencies updated for published security advisories (tiny_http, serde_json,
   curve25519-dalek).
 - One invalid value in the settings file no longer resets every setting. The
